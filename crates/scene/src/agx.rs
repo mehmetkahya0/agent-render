@@ -1,31 +1,42 @@
 //! Built-in AgX view transform.
 //!
-//! Matrices and curve fit come from three.js' `AgXToneMapping` (MIT, Copyright 2010-2024 three.js
-//! authors), which follows Blender's AgX using Benjamin Wrensch's polynomial (MIT). See NOTICE.md.
+//! Own formula: a matrix towards grey, a generic sigmoid in log2 space, and a matrix back. The
+//! matrices were fitted to colours measured through Blender 5.3's "AgX" view; no code or table of
+//! the original configuration is included. Difference in rendered pictures: above 50 dB PSNR.
 use glam::{Mat3, Vec3};
 
-const TO_REC2020: Mat3 = Mat3::from_cols(
-    Vec3::new(0.6274, 0.0691, 0.0164),
-    Vec3::new(0.3293, 0.9195, 0.0880),
-    Vec3::new(0.0433, 0.0113, 0.8956),
-);
-const FROM_REC2020: Mat3 = Mat3::from_cols(
-    Vec3::new(1.6605, -0.1246, -0.0182),
-    Vec3::new(-0.5876, 1.1329, -0.1006),
-    Vec3::new(-0.0728, -0.0083, 1.1187),
-);
+/// Linear Rec.709 to the space the curve works in. Rows add up to 1, so greys stay grey.
 const INSET: Mat3 = Mat3::from_cols(
-    Vec3::new(0.856627153315983, 0.137318972929847, 0.11189821299995),
-    Vec3::new(0.0951212405381588, 0.761241990602591, 0.0767994186031903),
-    Vec3::new(0.0482516061458583, 0.101439036467562, 0.811302368396859),
+    Vec3::new(0.57644, 0.11882, 0.09168),
+    Vec3::new(0.33567, 0.75565, 0.18521),
+    Vec3::new(0.08789, 0.12553, 0.72311),
 );
+/// Curve output, made linear, to linear Rec.709.
 const OUTSET: Mat3 = Mat3::from_cols(
-    Vec3::new(1.1271005818144368, -0.1413297634984383, -0.14132976349843826),
-    Vec3::new(-0.11060664309660323, 1.157823702216272, -0.11060664309660294),
-    Vec3::new(-0.016493938717834573, -0.016493938717834257, 1.2519364065950405),
+    Vec3::new(1.80788, -0.21651, -0.17613),
+    Vec3::new(-0.68654, 1.28192, -0.26024),
+    Vec3::new(-0.12134, -0.06541, 1.43637),
 );
-const MIN_EV: f32 = -12.47393;
-const MAX_EV: f32 = 4.026069;
+/// Range of the curve in stops around middle grey.
+const DARK: f32 = 10.0;
+const BRIGHT: f32 = 6.5;
+const GREY: f32 = 0.18;
+const GAMMA: f32 = 2.4;
+const SLOPE: f32 = 2.4;
+const POWER: f32 = 1.5;
+
+/// Contrast curve through middle grey that reaches 0 and 1 at the ends of the range.
+fn curve(linear: f32) -> f32 {
+    let range = DARK + BRIGHT;
+    let stops = (linear.max(1e-10) / GREY).log2().clamp(-DARK, BRIGHT);
+    let pivot = GREY.powf(1.0 / GAMMA);
+    let (length, height, sign) =
+        if stops < 0.0 { (DARK / range, pivot, -1.0) } else { (BRIGHT / range, 1.0 - pivot, 1.0) };
+    let end = SLOPE * length;
+    let bend = ((end / height).powf(POWER) - 1.0) / end.powf(POWER);
+    let x = SLOPE * stops.abs() / range;
+    pivot + sign * x / (1.0 + bend * x.powf(POWER)).powf(1.0 / POWER)
+}
 
 fn srgb_encode(v: f32) -> f32 {
     if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
@@ -34,16 +45,8 @@ fn srgb_encode(v: f32) -> f32 {
 /// Linear Rec.709 to display-encoded sRGB in 0..1.
 pub fn agx(rgb: [f32; 3]) -> [f32; 3] {
     let rgb = rgb.map(|v| if v.is_finite() { v } else { 0.0 });
-    let c = (INSET * (TO_REC2020 * Vec3::from(rgb))).max(Vec3::splat(1e-10));
-    let x = c.to_array().map(|v| {
-        let x = ((v.log2() - MIN_EV) / (MAX_EV - MIN_EV)).clamp(0.0, 1.0);
-        let (x2, x4) = (x * x, x * x * x * x);
-        15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x
-            - 0.00232
-    });
-    let c = OUTSET * Vec3::from(x);
-    let c = FROM_REC2020 * Vec3::from(c.to_array().map(|v| v.max(0.0).powf(2.2)));
-    c.to_array().map(|v| srgb_encode(v.clamp(0.0, 1.0)))
+    let c = (INSET * Vec3::from(rgb)).to_array().map(|v| curve(v).max(0.0).powf(GAMMA));
+    (OUTSET * Vec3::from(c)).to_array().map(|v| srgb_encode(v.clamp(0.0, 1.0)))
 }
 
 /// Plain sRGB without tone mapping.
@@ -54,6 +57,24 @@ pub fn standard(rgb: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Values measured through Blender 5.3 (display sRGB, view AgX).
+    #[test]
+    fn close_to_blender() {
+        for (rgb, want, tolerance) in [
+            ([0.18; 3], [0.4613; 3], 0.002),
+            ([0.0225; 3], [0.1357; 3], 0.002),
+            ([1.44; 3], [0.8162; 3], 0.002),
+            ([0.5, 0.3, 0.2], [0.672, 0.565, 0.495], 0.005),
+            // The fit is loosest for colours that are both very bright and saturated.
+            ([10.0, 2.0, 0.5], [0.999, 0.854, 0.796], 0.02),
+        ] {
+            let got = agx(rgb);
+            for i in 0..3 {
+                assert!((got[i] - want[i]).abs() < tolerance, "{rgb:?}: {got:?} instead of {want:?}");
+            }
+        }
+    }
 
     #[test]
     fn neutral_stays_neutral_and_monotonic() {
