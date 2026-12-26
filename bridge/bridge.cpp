@@ -5,6 +5,12 @@
 #include <string>
 
 #include "device/device.h"
+
+/* These must come first: where Shader or Geometry is only forward declared, the inline socket
+ * setters of other nodes silently convert the pointer to bool. */
+#include "scene/geometry.h"
+#include "scene/shader.h"
+
 #include "scene/background.h"
 #include "scene/camera.h"
 #include "scene/film.h"
@@ -14,7 +20,6 @@
 #include "scene/object.h"
 #include "scene/pass.h"
 #include "scene/scene.h"
-#include "scene/shader.h"
 #include "scene/shader_graph.h"
 #include "scene/shader_nodes.h"
 #include "session/buffers.h"
@@ -24,6 +29,7 @@
 #include "util/hash.h"
 #include "util/path.h"
 #include "util/transform.h"
+#include "util/windows.h"
 
 #include <OpenColorIO/OpenColorIO.h>
 
@@ -308,9 +314,33 @@ const char *ar_error(void)
   return g_error.c_str();
 }
 
+/* Writes module offsets of the crashing stack to the log; scripts/crash.py names them. */
+static LONG WINAPI log_crash(EXCEPTION_POINTERS *e)
+{
+  void *frames[40];
+  const int count = CaptureStackBackTrace(0, 40, frames, nullptr);
+  fprintf(stderr, "crash %08lx at", e->ExceptionRecord->ExceptionCode);
+  for (int i = -1; i < count; i++) {
+    void *address = i < 0 ? e->ExceptionRecord->ExceptionAddress : frames[i];
+    HMODULE module = nullptr;
+    char name[MAX_PATH] = "?";
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<const char *>(address),
+                       &module);
+    GetModuleFileNameA(module, name, MAX_PATH);
+    const char *base = strrchr(name, '\\');
+    fprintf(stderr, " %s+%zx", base ? base + 1 : name, size_t(address) - size_t(module));
+  }
+  fputc('\n', stderr);
+  fflush(stderr);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
 int32_t ar_create(const char *kernel_dir, const char *cache_dir, ArCtx **out)
 {
   return guard([&] {
+    SetUnhandledExceptionFilter(log_crash);
     path_init(kernel_dir, cache_dir);
     vector<DeviceInfo> devices = Device::available_devices(DEVICE_MASK_OPTIX);
     const bool optix = !devices.empty();

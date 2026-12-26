@@ -17,3 +17,5 @@ if(_std)
   set_target_properties(cycles_bridge PROPERTIES CXX_STANDARD ${_std})
 endif()
 set_target_properties(cycles_bridge PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+# Turns crash offsets from the event log into function names.
+target_link_options(cycles_bridge PRIVATE "/MAP:${CMAKE_BINARY_DIR}/bin/cycles_bridge.map")
