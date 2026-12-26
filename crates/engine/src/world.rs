@@ -1,6 +1,7 @@
 use crate::args::Args;
 use crate::ffi::Cycles;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{EulerRot, Mat3, Mat4, Quat, Vec3};
+use scene::export::{number, numbers};
 use scene::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -14,7 +15,6 @@ type MeshKey = (usize, usize, usize);
 
 struct Item {
     node: Node,
-    visible: bool,
     material: Option<usize>,
     /// Engine object per primitive, with the engine mesh it uses.
     parts: Vec<(MeshKey, i32)>,
@@ -44,11 +44,15 @@ pub struct World {
     /// Engine ids of the studio lights and the bounds they were placed for.
     studio: Vec<i32>,
     studio_bounds: Option<(Vec3, Vec3)>,
+    /// Images the opened file refers to but that could not be loaded.
+    lost_textures: usize,
 }
 
-pub struct Prepared {
-    pub lighting: &'static str,
-    pub camera: String,
+/// A camera and where it stands.
+pub struct View {
+    pub name: String,
+    pub camera: Camera,
+    pub matrix: Mat4,
 }
 
 /// Rotation that points local -Z from `from` towards `to`, keeping +Y up.
@@ -241,6 +245,8 @@ impl World {
         for prims in doc.meshes {
             self.add_mesh(prims);
         }
+        self.lost_textures = doc.warnings.iter().filter(|w| w.code == "missing_texture").count();
+        self.environment = doc.environment;
         for node in doc.nodes {
             let id = self.add_node(node, None);
             if self.camera.is_none() && self.items[id].node.camera.is_some() {
@@ -248,7 +254,31 @@ impl World {
             }
             self.upload(id, cycles)?;
         }
+        self.camera = doc.active_camera.or(self.camera);
         Ok(())
+    }
+
+    /// Textured surfaces that have no texture coordinates.
+    pub fn missing_uv(&self) -> Option<Warning> {
+        let mut names = Vec::new();
+        let mut count = 0;
+        for p in self.meshes.iter().flat_map(|m| &m.prims) {
+            let Some(m) = p.material.map(|m| &self.materials[m].data) else { continue };
+            if m.textures().any(|t| p.uv[t.uv as usize].is_none()) {
+                count += 1;
+                if !names.contains(&m.name.as_str()) {
+                    names.push(&m.name);
+                }
+            }
+        }
+        names.truncate(5);
+        (count > 0).then(|| {
+            let message = format!(
+                "{count} surfaces have a texture but no UV coordinates and show one flat colour; materials: {}",
+                names.join(", ")
+            );
+            Warning::new("missing_uv", message)
+        })
     }
 
     fn unique(taken: impl Fn(&str) -> bool, name: &str) -> String {
@@ -279,7 +309,7 @@ impl World {
         node.name = Self::unique(|n| self.names.contains_key(n), &node.name);
         let id = self.items.len();
         self.names.insert(node.name.clone(), id);
-        self.items.push(Item { node, visible: true, material, parts: Vec::new(), light_id: -1 });
+        self.items.push(Item { node, material, parts: Vec::new(), light_id: -1 });
         id
     }
 
@@ -289,7 +319,7 @@ impl World {
     }
 
     fn is_visible(&self, id: usize) -> bool {
-        self.items[id].visible && self.items[id].node.parent.is_none_or(|p| self.is_visible(p))
+        !self.items[id].node.hidden && self.items[id].node.parent.is_none_or(|p| self.is_visible(p))
     }
 
     /// The material used when a primitive has none.
@@ -566,7 +596,7 @@ impl World {
             self.camera = Some(id);
         }
         if let Some(v) = visible {
-            self.items[id].visible = v;
+            self.items[id].node.hidden = !v;
         }
         if assign.is_some() {
             self.items[id].material = assign;
@@ -655,8 +685,8 @@ impl World {
         let t = &item.node.local;
         let mut out = json!({
             "target": item.node.name,
-            "position": t.translation.to_array(),
-            "scale": t.scale.to_array(),
+            "position": numbers(&t.translation.to_array()),
+            "scale": numbers(&t.scale.to_array()),
         });
         if let Some(mesh) = item.node.mesh {
             let prims = &self.meshes[mesh].prims;
@@ -700,53 +730,87 @@ impl World {
             "cameras": names(&|i| i.node.camera.is_some()),
             "active_camera": self.camera.map(|c| self.items[c].node.name.as_str()),
             "triangles": triangles,
-            "bounds": self.bounds().map(|(a, b)| [a.to_array(), b.to_array()]),
+            "bounds": self.bounds().map(box_json),
         })
+    }
+
+    fn item_bounds(&self, id: usize) -> Option<(Vec3, Vec3)> {
+        let (lo, hi) = self.meshes[self.items[id].node.mesh?].bounds?;
+        let matrix = self.world_matrix(id);
+        corners(lo, hi).map(|c| matrix.transform_point3(c)).map(|p| (p, p)).into_iter().reduce(union)
     }
 
     /// World bounds of everything visible.
     fn bounds(&self) -> Option<(Vec3, Vec3)> {
-        let mut out: Option<(Vec3, Vec3)> = None;
-        for (id, item) in self.items.iter().enumerate() {
-            let Some((lo, hi)) = item.node.mesh.and_then(|m| self.meshes[m].bounds) else {
-                continue;
-            };
-            if !self.is_visible(id) {
-                continue;
-            }
-            let matrix = self.world_matrix(id);
-            for corner in corners(lo, hi) {
-                let p = matrix.transform_point3(corner);
-                out = Some(out.map_or((p, p), |(a, b)| (a.min(p), b.max(p))));
-            }
-        }
-        out
+        (0..self.items.len())
+            .filter(|id| self.is_visible(*id))
+            .filter_map(|id| self.item_bounds(id))
+            .reduce(union)
     }
 
-    /// Sends camera and lighting, filling in whatever the scene does not define.
-    pub fn prepare(&mut self, aspect: f32, cycles: &Cycles) -> Result<Prepared> {
-        let bounds = self.bounds();
-        if bounds.is_none() && self.camera.is_none() {
-            return Err(Error::new("empty_scene", "nothing to render; use open or create first"));
-        }
-        let bounds = bounds.unwrap_or((Vec3::NEG_ONE, Vec3::ONE));
-        let camera = match self.camera {
-            Some(id) => {
-                let data = self.items[id].node.camera.as_ref().unwrap();
-                cycles.camera(data, self.world_matrix(id))?;
-                self.items[id].node.name.clone()
-            }
-            None => {
-                let size = (bounds.1 - bounds.0).length().max(1e-4);
-                let mut data = Camera::default();
-                let view = frame(bounds, &data, aspect);
-                data.znear = size * 1e-4;
-                data.zfar = size * 1e3;
-                cycles.camera(&data, view.matrix())?;
-                "auto".into()
-            }
-        };
+    fn is_below(&self, id: usize, root: usize) -> bool {
+        id == root || self.items[id].node.parent.is_some_and(|p| self.is_below(p, root))
+    }
 
+    fn bounds_below(&self, root: usize) -> Option<(Vec3, Vec3)> {
+        (root..self.items.len())
+            .filter(|id| self.is_below(*id, root))
+            .filter_map(|id| self.item_bounds(id))
+            .reduce(union)
+    }
+
+    /// The active camera, or one that shows the whole scene.
+    pub fn view(&self, aspect: f32) -> Result<View> {
+        if let Some(id) = self.camera {
+            return Ok(View {
+                name: self.items[id].node.name.clone(),
+                camera: self.items[id].node.camera.clone().unwrap(),
+                matrix: self.world_matrix(id),
+            });
+        }
+        Ok(perspective(self.bounds().ok_or_else(empty_scene)?, aspect))
+    }
+
+    /// Front, right side, top and perspective around the scene or one object.
+    pub fn around(&self, target: Option<&str>, aspect: f32) -> Result<[View; 4]> {
+        let bounds = match target {
+            Some(name) => {
+                let id = self.find(name)?;
+                self.bounds_below(id).ok_or_else(|| {
+                    Error::new("bad_value", format!("{name} has no geometry to show"))
+                })?
+            }
+            None => self.bounds().ok_or_else(empty_scene)?,
+        };
+        let (centre, half) = ((bounds.0 + bounds.1) / 2.0, (bounds.1 - bounds.0) / 2.0);
+        let distance = half.length().max(1e-4);
+        let scene = self.bounds().map_or(distance, |(a, b)| (b - a).length()).max(distance);
+        let ortho = |name: &str, rotation: Quat, w: f32, h: f32| View {
+            name: name.into(),
+            camera: Camera {
+                ortho: Some(h.max(w / aspect).max(1e-4) * 1.08),
+                znear: distance * 1e-3,
+                zfar: distance * 4.0 + scene * 2.0,
+                ..Default::default()
+            },
+            // Just outside the target, so that nothing in front of it hides it.
+            matrix: Mat4::from_rotation_translation(
+                rotation,
+                centre + rotation * Vec3::Z * distance * 1.05,
+            ),
+        };
+        let quarter = std::f32::consts::FRAC_PI_2;
+        Ok([
+            ortho("front", Quat::IDENTITY, half.x, half.y),
+            ortho("right", Quat::from_rotation_y(quarter), half.z, half.y),
+            ortho("top", Quat::from_rotation_x(-quarter), half.x, half.z),
+            View { name: "perspective".into(), ..perspective(bounds, aspect) },
+        ])
+    }
+
+    /// Sends the lights, with a studio if the scene has none. Returns whether it has.
+    pub fn prepare_lighting(&mut self, cycles: &Cycles) -> Result<bool> {
+        let bounds = self.bounds().unwrap_or((Vec3::NEG_ONE, Vec3::ONE));
         let lit = self.environment.is_some() || self.items.iter().any(|i| i.node.light.is_some());
         if lit {
             for id in std::mem::take(&mut self.studio) {
@@ -765,7 +829,203 @@ impl World {
             cycles.background(environment.0, environment.1)?;
             self.sent_environment = Some(environment);
         }
-        Ok(Prepared { lighting: if lit { "scene" } else { "studio" }, camera })
+        Ok(lit)
+    }
+
+    /// Problems the scene has regardless of the pixels.
+    pub fn problems(&self, view: &View, aspect: f32, lit: bool, warnings: &mut Vec<Warning>) {
+        if !lit {
+            warnings.push(Warning::new("no_light", "the scene has no light; studio light was used"));
+        }
+        let mut outside = Vec::new();
+        let mut meshes = 0;
+        for id in (0..self.items.len()).filter(|id| self.is_visible(*id)) {
+            if let Some((lo, hi)) = self.item_bounds(id) {
+                meshes += 1;
+                if !in_frame(view, aspect, lo, hi) {
+                    outside.push(self.items[id].node.name.as_str());
+                }
+            }
+        }
+        if !outside.is_empty() {
+            let more = if outside.len() > 5 { ", ..." } else { "" };
+            let names = outside[..outside.len().min(5)].join(", ");
+            let message = format!("{} of {meshes} objects are outside the picture: {names}{more}", outside.len());
+            warnings.push(Warning::new("out_of_frame", message));
+        }
+        let mut lost: Vec<_> = self
+            .materials
+            .iter()
+            .flat_map(|m| m.data.textures())
+            .map(|t| &t.path)
+            .filter(|p| !p.is_file())
+            .collect();
+        lost.sort();
+        lost.dedup();
+        let lost = lost.len() + self.lost_textures;
+        if lost > 0 {
+            warnings.push(Warning::new("missing_texture", format!("{lost} texture files are missing")));
+        }
+    }
+
+    pub fn inspect(&self, mut a: Args) -> Result<Value> {
+        let (target, material) = (a.string("target")?, a.string("material")?);
+        let filter = a.string("filter")?.unwrap_or_default().to_lowercase();
+        let offset = a.integer("offset", 0, i32::MAX as i64)?.unwrap_or(0) as usize;
+        let limit = a.integer("limit", 1, 1000)?.unwrap_or(50) as usize;
+        a.finish()?;
+        if let Some(name) = material {
+            return Ok(self.inspect_material(self.find_material(&name)?));
+        }
+        match target {
+            Some(t) if t == "environment" && !self.names.contains_key("environment") => {
+                let (color, strength) = self.environment.unwrap_or(DEFAULT_ENVIRONMENT);
+                Ok(json!({"target": t, "color": numbers(&color), "strength": number(strength),
+                    "default": self.environment.is_none()}))
+            }
+            Some(t) if t == "camera" && self.camera.is_some() && !self.names.contains_key("camera") => {
+                Ok(self.inspect_item(self.camera.unwrap()))
+            }
+            Some(t) => Ok(self.inspect_item(self.find(&t)?)),
+            None => {
+                let ids: Vec<usize> = (0..self.items.len())
+                    .filter(|id| self.items[*id].node.name.to_lowercase().contains(&filter))
+                    .collect();
+                let list: Vec<Value> = ids
+                    .iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|id| {
+                        let mut v = json!({"name": self.items[*id].node.name, "type": self.kind(*id)});
+                        if let Some(b) = self.item_bounds(*id) {
+                            v["bounds"] = box_json(b);
+                        }
+                        if !self.is_visible(*id) {
+                            v["visible"] = json!(false);
+                        }
+                        v
+                    })
+                    .collect();
+                Ok(json!({"total": ids.len(), "offset": offset, "items": list}))
+            }
+        }
+    }
+
+    fn kind(&self, id: usize) -> &'static str {
+        let node = &self.items[id].node;
+        match &node.light {
+            _ if node.mesh.is_some() => "mesh",
+            Some(Light { kind: LightKind::Point, .. }) => "point_light",
+            Some(Light { kind: LightKind::Spot, .. }) => "spot_light",
+            Some(Light { kind: LightKind::Sun, .. }) => "sun",
+            Some(Light { kind: LightKind::Area, .. }) => "area_light",
+            None if node.camera.is_some() => "camera",
+            None => "group",
+        }
+    }
+
+    fn inspect_item(&self, id: usize) -> Value {
+        let mut out = self.describe(id);
+        let node = &self.items[id].node;
+        let (z, y, x) = node.local.rotation.to_euler(EulerRot::ZYX);
+        let degrees = |v: f32| (v.to_degrees() as f64 * 1e3).round() / 1e3 + 0.0;
+        out["type"] = json!(self.kind(id));
+        out["rotation"] = json!([x, y, z].map(degrees));
+        out["world_position"] = measured(self.world_matrix(id).w_axis.truncate());
+        out["visible"] = json!(self.is_visible(id));
+        let children: Vec<_> = self
+            .items
+            .iter()
+            .filter(|i| i.node.parent == Some(id))
+            .map(|i| i.node.name.as_str())
+            .collect();
+        if !children.is_empty() {
+            out["child_count"] = json!(children.len());
+            out["children"] = json!(&children[..children.len().min(50)]);
+        }
+        if let Some(b) = self.bounds_below(id) {
+            out["bounds"] = box_json(b);
+            out["size"] = measured(b.1 - b.0);
+        }
+        if let Some(mesh) = node.mesh {
+            let prims = &self.meshes[mesh].prims;
+            out["vertices"] = json!(prims.iter().map(|p| p.positions.len()).sum::<usize>());
+            out["triangles"] = json!(prims.iter().map(|p| p.indices.len() / 3).sum::<usize>());
+        }
+        if let Some(l) = &node.light {
+            out["color"] = numbers(&l.color);
+            out["power"] = number(l.power);
+            match l.kind {
+                LightKind::Sun => out["angle"] = json!(degrees(l.sun_angle)),
+                LightKind::Area => out["size"] = numbers(&l.size),
+                _ => out["radius"] = number(l.radius),
+            }
+            if l.kind == LightKind::Spot {
+                out["angle"] = json!(degrees(l.spot_angle));
+                out["blend"] = number(l.spot_blend);
+            }
+        }
+        if let Some(c) = &node.camera {
+            match c.ortho {
+                Some(half) => out["ortho_height"] = number(half * 2.0),
+                None => out["fov"] = json!(degrees(c.yfov)),
+            }
+            out["aperture_radius"] = number(c.aperture_radius);
+            out["focus_distance"] = number(c.focus_distance);
+            out["active"] = json!(self.camera == Some(id));
+        }
+        out
+    }
+
+    fn inspect_material(&self, id: usize) -> Value {
+        let m = &self.materials[id].data;
+        let users: Vec<_> = self
+            .items
+            .iter()
+            .filter(|i| {
+                i.node.mesh.is_some_and(|mesh| match i.material {
+                    Some(m) => m == id,
+                    None => self.meshes[mesh].prims.iter().any(|p| p.material == Some(id)),
+                })
+            })
+            .map(|i| i.node.name.as_str())
+            .collect();
+        let textures: serde_json::Map<String, Value> = m
+            .named_textures()
+            .into_iter()
+            .filter_map(|(name, t)| Some((name.into(), json!(t.as_ref()?.path))))
+            .collect();
+        json!({
+            "material": m.name,
+            "color": numbers(&m.base[..3]),
+            "alpha": number(m.base[3]),
+            "alpha_mode": format!("{:?}", m.alpha).to_lowercase(),
+            "metallic": number(m.metallic),
+            "roughness": number(m.roughness),
+            "ior": number(m.ior),
+            "specular": number(m.specular),
+            "transmission": number(m.transmission),
+            "coat": number(m.coat),
+            "coat_roughness": number(m.coat_roughness),
+            "emission": numbers(&m.emission),
+            "emission_strength": number(m.emission_strength),
+            "textures": textures,
+            "used_by_count": users.len(),
+            "used_by": &users[..users.len().min(50)],
+        })
+    }
+
+    pub fn export(&self, path: &Path) -> Result<Vec<Warning>> {
+        if self.items.is_empty() {
+            return Err(empty_scene());
+        }
+        export::write(path, &export::Scene {
+            nodes: self.items.iter().map(|i| (&i.node, i.material)).collect(),
+            meshes: self.meshes.iter().map(|m| m.prims.as_slice()).collect(),
+            materials: self.materials.iter().map(|m| &m.data).collect(),
+            active_camera: self.camera,
+            environment: self.environment,
+        })
     }
 
     /// Key, fill and rim area lights around the scene.
@@ -793,6 +1053,44 @@ impl World {
         self.studio_bounds = Some(bounds);
         Ok(())
     }
+}
+
+fn empty_scene() -> Error {
+    Error::new("empty_scene", "the scene is empty; use open or create first")
+}
+
+fn union(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> (Vec3, Vec3) {
+    (a.0.min(b.0), a.1.max(b.1))
+}
+
+/// Computed values to 0.01 mm, which hides float rounding.
+fn measured(v: Vec3) -> Value {
+    v.to_array().iter().map(|v| json!(format!("{v:.5}").parse::<f64>().unwrap_or(0.0) + 0.0)).collect()
+}
+
+fn box_json((lo, hi): (Vec3, Vec3)) -> Value {
+    json!({"min": measured(lo), "max": measured(hi)})
+}
+
+fn perspective(bounds: (Vec3, Vec3), aspect: f32) -> View {
+    let size = (bounds.1 - bounds.0).length().max(1e-4);
+    let camera = Camera { znear: size * 1e-4, zfar: size * 1e3, ..Default::default() };
+    View { name: "auto".into(), matrix: frame(bounds, &camera, aspect).matrix(), camera }
+}
+
+/// False when the whole box lies beyond one side of the picture.
+fn in_frame(view: &View, aspect: f32, lo: Vec3, hi: Vec3) -> bool {
+    let (_, rotation, translation) = view.matrix.to_scale_rotation_translation();
+    let to_camera = Mat4::from_rotation_translation(rotation, translation).inverse();
+    let points = corners(lo, hi).map(|c| to_camera.transform_point3(c));
+    let tan = (view.camera.yfov / 2.0).tan();
+    let half = |p: &Vec3| view.camera.ortho.unwrap_or(-p.z * tan);
+    let beyond = |test: &dyn Fn(&Vec3) -> bool| points.iter().all(test);
+    !(beyond(&|p| -p.z < view.camera.znear)
+        || beyond(&|p| p.x > half(p) * aspect)
+        || beyond(&|p| -p.x > half(p) * aspect)
+        || beyond(&|p| p.y > half(p))
+        || beyond(&|p| -p.y > half(p)))
 }
 
 fn corners(lo: Vec3, hi: Vec3) -> [Vec3; 8] {
@@ -867,6 +1165,15 @@ mod tests {
                 assert!(p.y.abs() <= -p.z * tan && p.x.abs() <= -p.z * tan * aspect);
             }
         }
+    }
+
+    #[test]
+    fn objects_outside_the_picture_are_found() {
+        let view = View { name: String::new(), camera: Camera::default(), matrix: Mat4::IDENTITY };
+        let at = |c: Vec3| in_frame(&view, 1.0, c - 0.5, c + 0.5);
+        assert!(at(Vec3::new(0.0, 0.0, -5.0)) && at(Vec3::ZERO));
+        assert!(!at(Vec3::new(0.0, 0.0, 5.0)) && !at(Vec3::new(9.0, 0.0, -5.0)));
+        assert!(!at(Vec3::new(0.0, -9.0, -5.0)));
     }
 
     #[test]

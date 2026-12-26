@@ -58,11 +58,20 @@ print("BLENDER seconds", round(time.time() - t, 1))
 r.image_settings.file_format = "PNG"
 r.image_settings.color_mode, r.image_settings.color_depth = "RGB", "8"
 bpy.data.images["Render Result"].save_render(str(out / "blender.png"))
+s.view_settings.look = "None"
+bpy.data.images["Render Result"].save_render(str(out / "blender_nolook.png"))
+
+# Two data folders: Blender's own OCIO file, and nothing, which is what users get.
+config = pathlib.Path(bpy.utils.system_resource("DATAFILES")) / "colormanagement/config.ocio"
+for name in ("ocio", "builtin"):
+    (out / name).mkdir(exist_ok=True)
+(out / "ocio/settings.json").write_text(json.dumps({"ocio_config": str(config)}))
 
 
-def run(command, **args):
+def run(data, command, **args):
     # Blender's own environment must not reach the program under test.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OCIO", "PYTHON"))}
+    env["AGENT_RENDER_DATA"] = str(out / data)
     p = subprocess.run([EXE, command, "-"], input=json.dumps(args), capture_output=True, text=True, env=env)
     reply = json.loads(p.stdout)
     if not reply["ok"]:
@@ -72,7 +81,7 @@ def run(command, **args):
 
 def read(name):
     a = oiio.ImageInput.open(str(out / name))
-    pixels = np.asarray(a.read_image("float" if name[-3:] != "png" else "uint8"), dtype=np.float64)
+    pixels = np.asarray(a.read_image("uint8" if name.endswith("png") else "float"), dtype=np.float64)
     a.close()
     return pixels[..., :3] / (255 if name.endswith("png") else 1)
 
@@ -81,19 +90,28 @@ def psnr(a, b):
     return 10 * math.log10(1 / max(np.mean((a - b) ** 2), 1e-20))
 
 
-run("open", path=scene_path)
 args = dict(width=W, height=H, samples=samples, noise_threshold=0, denoise=False, exposure=exposure)
-extra = {"look": look} if look else {}
-one = run("render", out=str(out / "ours.png"), linear_out=str(out / "ours.pfm"), **args, **extra)
-print("OURS", one["result"]["ms"], one["result"]["color"], one["warnings"])
-run("render", out=str(out / "ours_seed.png"), linear_out=str(out / "seed.pfm"), seed=7, **args, **extra)
-b, a, a2 = read("blender.png"), read("ours.png"), read("ours_seed.png")
-print(f"PSNR display            {psnr(a, b):.2f} dB   (ours against itself with another seed: {psnr(a, a2):.2f} dB)")
+run("ocio", "open", path=scene_path)
+one = run("ocio", "render", out=str(out / "ours.png"), linear_out=str(out / "ours.pfm"), **args, **({"look": look} if look else {}))
+print("OURS", one["result"]["ms"], one["result"]["color"], [w["code"] for w in one["warnings"]])
+run("ocio", "render", out=str(out / "ours_seed.png"), seed=7, **args, **({"look": look} if look else {}))
+run("ocio", "render", out=str(out / "ours_nolook.png"), **args)
+run("ocio", "stop")
+run("builtin", "open", path=scene_path)
+two = run("builtin", "render", out=str(out / "ours_builtin.png"), **args)
+assert two["result"]["color"]["source"] == "builtin"
+run("builtin", "stop")
+
+b, a = read("blender.png"), read("ours.png")
+print(f"PSNR same OCIO file        {psnr(a, b):.2f} dB   (our own noise, other seed: {psnr(a, read('ours_seed.png')):.2f} dB)")
+print(f"PSNR built-in AgX          {psnr(read('ours_builtin.png'), read('blender_nolook.png')):.2f} dB   (Blender AgX without look)")
+c, d = read("ours_builtin.png"), read("ours_nolook.png")
+print(f"PSNR colour transform only {psnr(c, d):.2f} dB   largest difference {np.abs(c - d).max() * 255:.0f}/255, mean {np.abs(c - d).mean() * 255:.2f}/255")
 lb, la = read("blender.exr"), read("ours.pfm")
-print("linear mean  blender", lb.mean((0, 1)).round(5), " ours", la.mean((0, 1)).round(5))
+print("LINEAR mean  blender", lb.mean((0, 1)).round(5), " ours", la.mean((0, 1)).round(5))
 d = np.abs(a - b).mean(2)
 blocks = d[: H // 80 * 80, : W // 80 * 80].reshape(H // 80, 80, W // 80, 80).mean((1, 3))
-print("mean abs difference per 80 px block (x1000)")
+print("BLOCKS mean abs difference per 80 px (x1000)")
 print((blocks * 1000).round().astype(int))
 o = oiio.ImageBuf(np.clip(d * 8, 0, 1).astype(np.float32)[..., None])
 o.write(str(out / "difference_x8.png"), "uint8")

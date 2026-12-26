@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 /// Lumens per watt used by the glTF "spec" light units, as in Blender.
-const LUMENS_PER_WATT: f32 = 683.0;
+pub(crate) const LUMENS_PER_WATT: f32 = 683.0;
 
 const SUPPORTED: &[&str] = &[
     "KHR_lights_punctual",
@@ -573,6 +573,13 @@ impl Loader<'_> {
         if list(&json["scenes"]).len() > 1 {
             self.warn("ignored_scenes", "only the default scene was loaded");
         }
+        let extra = &scene["extras"]["agent_render"];
+        let active_camera = index(&extra["active_camera"]);
+        let environment = &extra["environment"];
+        if environment.is_object() {
+            let color = nums(&environment["color"], [0.0; 3]);
+            doc.environment = Some((color, num(&environment["strength"], 1.0)));
+        }
         let mut seen = vec![false; nodes.len()];
         let roots: Vec<usize> = if scene.is_object() {
             list(&scene["nodes"]).iter().filter_map(index).collect()
@@ -593,16 +600,42 @@ impl Loader<'_> {
                 return Err(bad(format!("node {id} uses a missing mesh")));
             }
             let light = index(&n["extensions"]["KHR_lights_punctual"]["light"]);
+            // Written by export.rs for things glTF has no place for.
+            let extra = &n["extras"]["agent_render"];
+            let mut light = light.and_then(|l| self.light(l));
+            if let Some(l) = &mut light {
+                l.radius = num(&extra["light"]["radius"], l.radius);
+                l.sun_angle = num(&extra["light"]["sun_angle"], l.sun_angle);
+            }
+            let area = &extra["light"]["area"];
+            if area.is_object() {
+                light = Some(Light {
+                    kind: LightKind::Area,
+                    color: nums(&area["color"], [1.0; 3]),
+                    power: num(&area["power"], 100.0),
+                    size: nums(&area["size"], [1.0; 2]),
+                    ..Default::default()
+                });
+            }
+            let mut camera = index(&n["camera"]).map(|c| self.camera(c));
+            if let Some(c) = &mut camera {
+                c.aperture_radius = num(&extra["camera"]["aperture_radius"], c.aperture_radius);
+                c.focus_distance = num(&extra["camera"]["focus_distance"], c.focus_distance);
+            }
             let node = Node {
                 name: n["name"].as_str().map_or_else(|| format!("node_{id}"), str::to_owned),
                 parent,
                 local: self.node_transform(n),
                 mesh,
-                light: light.and_then(|l| self.light(l)),
-                camera: index(&n["camera"]).map(|c| self.camera(c)),
+                light,
+                camera,
+                hidden: extra["hidden"] == true,
             };
             doc.nodes.push(node);
             let me = doc.nodes.len() - 1;
+            if active_camera == Some(id) && doc.nodes[me].camera.is_some() {
+                doc.active_camera = Some(me);
+            }
             stack.extend(list(&n["children"]).iter().rev().filter_map(index).map(|c| (c, Some(me))));
         }
         doc.warnings = self

@@ -1,5 +1,6 @@
 //! Renderer-independent scene data: glTF loading, basic shapes and the AgX view transform.
 pub mod agx;
+pub mod export;
 pub mod gltf;
 pub mod shapes;
 
@@ -123,6 +124,28 @@ impl Default for Material {
     }
 }
 
+impl Material {
+    /// Every texture slot, in the order the bridge expects.
+    pub fn named_textures(&self) -> [(&'static str, &Option<Texture>); 10] {
+        [
+            ("base", &self.base_tex),
+            ("metallic_roughness", &self.mr_tex),
+            ("normal", &self.normal_tex),
+            ("emission", &self.emission_tex),
+            ("transmission", &self.transmission_tex),
+            ("coat", &self.coat_tex),
+            ("coat_roughness", &self.coat_roughness_tex),
+            ("coat_normal", &self.coat_normal_tex),
+            ("specular", &self.specular_tex),
+            ("specular_tint", &self.specular_tint_tex),
+        ]
+    }
+
+    pub fn textures(&self) -> impl Iterator<Item = &Texture> {
+        self.named_textures().into_iter().filter_map(|(_, t)| t.as_ref())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Primitive {
     pub positions: Vec<[f32; 3]>,
@@ -230,6 +253,8 @@ pub struct Node {
     pub mesh: Option<usize>,
     pub light: Option<Light>,
     pub camera: Option<Camera>,
+    /// Hides the node and everything below it.
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -237,6 +262,8 @@ pub struct Document {
     pub nodes: Vec<Node>,
     pub meshes: Vec<Vec<Primitive>>,
     pub materials: Vec<Material>,
+    pub active_camera: Option<usize>,
+    pub environment: Option<([f32; 3], f32)>,
     pub warnings: Vec<Warning>,
 }
 

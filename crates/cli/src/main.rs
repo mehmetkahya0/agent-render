@@ -1,7 +1,9 @@
 //! `agent-render <command> key=value ...` prints one JSON object. The first command starts a
 //! background process that keeps the scene and the OptiX kernels in memory.
+mod mcp;
 mod pipe;
 
+use engine::spec::{self, Kind, field_kind};
 use pipe::Pipe;
 use serde_json::{Map, Value, json};
 use std::io::{ErrorKind, Read};
@@ -18,31 +20,11 @@ use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_
 const IDLE: Duration = Duration::from_secs(600);
 const HOUR: Duration = Duration::from_secs(3600);
 
-const HELP: &str = r##"agent-render <command> [key=value ...]   (or "-" to read a JSON object from stdin)
-Values are JSON, anything else is text: position=[0,1,0] color=#ff0000 name=box
-Units: metres, degrees, Y up. Positions are relative to the parent. Lights and cameras face -Z.
-
-open    path=scene.glb
-create  kind=cube|sphere|cylinder|cone|plane|torus|mesh|camera|point_light|spot_light|sun|area_light
-        name parent position rotation scale look_at
-        size | radius height tube | vertices=[[x,y,z],..] faces=[[0,1,2],..] smooth
-        material=<name> or material properties
-set     target=<object>|camera|environment   or   material=<name>
-        position rotation scale look_at visible
-        color alpha metallic roughness ior specular transmission coat coat_roughness
-        emission emission_strength base_texture=<path>|null
-        lights: power color radius angle blend size     environment: color strength
-        cameras: fov ortho_height aperture_radius focus_distance active
-render  quality=draft|final width height out=<file.png> samples noise_threshold denoise
-        exposure view=agx|standard look seed linear_out=<file.pfm>
-status
-stop"##;
-
 fn failure(code: &str, message: impl std::fmt::Display) -> Value {
     json!({"ok": false, "error": {"code": code, "message": message.to_string()}})
 }
 
-fn parse_args(args: &[String]) -> Result<Value, Value> {
+fn parse_args(command: &str, args: &[String]) -> Result<Value, Value> {
     if args == ["-"] {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(|e| failure("bad_input", e))?;
@@ -54,12 +36,12 @@ fn parse_args(args: &[String]) -> Result<Value, Value> {
         let Some((key, value)) = arg.split_once('=') else {
             return Err(failure("bad_argument", format!("{arg}: expected key=value")));
         };
-        let parsed = match key {
+        let parsed = match field_kind(command, key) {
             // Names and paths stay text even when they look like numbers.
-            "path" | "name" | "target" | "material" | "parent" | "out" | "linear_out" => None,
+            Some(Kind::Text) => None,
             _ => serde_json::from_str(value).ok(),
         };
-        if value.starts_with(['[', '{']) && parsed.is_none() {
+        if value.starts_with(['[', '{']) && parsed.is_none() && field_kind(command, key) != Some(Kind::Text) {
             return Err(failure("bad_json", format!("{key} is not valid JSON: {value}")));
         }
         map.insert(key.into(), parsed.unwrap_or_else(|| Value::String(value.into())));
@@ -102,7 +84,7 @@ fn start_daemon(dirs: &Dirs) -> std::io::Result<std::process::Child> {
         .spawn()
 }
 
-fn request(command: &str, args: Value) -> Result<Value, Value> {
+pub fn request(command: &str, args: Value) -> Result<Value, Value> {
     let io = |e: std::io::Error| failure("daemon_error", e);
     let dirs = dirs().map_err(io)?;
     let name = pipe::name(&dirs.data).map_err(io)?;
@@ -186,8 +168,17 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().map_or("help", |s| s.as_str());
     if ["help", "--help", "-h"].contains(&command) {
-        println!("{HELP}");
+        println!("{}", spec::help());
         return ExitCode::SUCCESS;
+    }
+    if command == "mcp" {
+        return match mcp::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if command == "daemon" {
         return match daemon() {
@@ -198,7 +189,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    let reply = parse_args(&args[1..]).and_then(|a| request(command, a)).unwrap_or_else(|e| e);
+    let reply = parse_args(command, &args[1..]).and_then(|a| request(command, a)).unwrap_or_else(|e| e);
     println!("{reply}");
     if reply["ok"] == true { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -210,12 +201,12 @@ mod tests {
     #[test]
     fn key_value_arguments() {
         let args = ["position=[0,1,0]", "color=#ff0000", "name=12", "visible=false", "radius=2"];
-        let v = parse_args(&args.map(String::from)).unwrap();
+        let v = parse_args("create", &args.map(String::from)).unwrap();
         assert_eq!(
             v,
             json!({"position": [0, 1, 0], "color": "#ff0000", "name": "12", "visible": false, "radius": 2})
         );
-        assert_eq!(parse_args(&["x".into()]).unwrap_err()["error"]["code"], "bad_argument");
-        assert_eq!(parse_args(&["p=[1,".into()]).unwrap_err()["error"]["code"], "bad_json");
+        assert_eq!(parse_args("set", &["x".into()]).unwrap_err()["error"]["code"], "bad_argument");
+        assert_eq!(parse_args("set", &["p=[1,".into()]).unwrap_err()["error"]["code"], "bad_json");
     }
 }

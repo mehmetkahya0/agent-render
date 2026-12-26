@@ -93,6 +93,26 @@ pub struct RenderParams {
     pub transparent_bounces: i32,
 }
 
+impl RenderParams {
+    /// Blender's default bounce limits.
+    pub fn new(width: i32, height: i32) -> Self {
+        Self {
+            width,
+            height,
+            samples: 32,
+            denoise: 0,
+            adaptive: 0,
+            seed: 0,
+            threshold: 0.0,
+            max_bounces: 12,
+            diffuse_bounces: 4,
+            glossy_bounces: 4,
+            transmission_bounces: 12,
+            transparent_bounces: 8,
+        }
+    }
+}
+
 #[repr(C)]
 struct Ctx {
     _private: [u8; 0],
@@ -217,18 +237,7 @@ impl Cycles {
     }
 
     pub fn material(&self, m: &Material, id: &mut i32) -> Result<()> {
-        let textures = [
-            &m.base_tex,
-            &m.mr_tex,
-            &m.normal_tex,
-            &m.emission_tex,
-            &m.transmission_tex,
-            &m.coat_tex,
-            &m.coat_roughness_tex,
-            &m.coat_normal_tex,
-            &m.specular_tex,
-            &m.specular_tint_tex,
-        ];
+        let textures = m.named_textures().map(|(_, t)| t);
         let mut paths = Vec::new();
         for t in textures {
             paths.push(t.as_ref().map(|t| path_str(&t.path)).transpose()?);
