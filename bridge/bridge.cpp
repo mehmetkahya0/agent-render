@@ -98,6 +98,7 @@ struct ArCtx {
   std::map<int, Object *> lights;
   Object *background_object = nullptr;
   Shader *background_shader = nullptr;
+  Shader *light_shader = nullptr;
 };
 
 template<typename T> static T *get(std::map<int, T *> &map, const int id, const char *what)
@@ -541,7 +542,18 @@ int32_t ar_light(ArCtx *c, const ArLight *in, const float tfm[12], const int32_t
                      in->type == 1 ? static_cast<Light *>(c->scene->create_node<SpotLight>()) :
                      in->type == 2 ? static_cast<Light *>(c->scene->create_node<SunLight>()) :
                                      static_cast<Light *>(c->scene->create_node<AreaLight>());
-      set_shader(light, c->scene->default_light);
+      if (!c->light_shader) {
+        /* Scene::default_light has zero strength. */
+        unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+        EmissionNode *node = graph->create_node<EmissionNode>();
+        node->set_color(one_float3());
+        node->set_strength(1.0f);
+        graph->connect(node->output("Emission"), graph->output()->input("Surface"));
+        c->light_shader = c->scene->create_node<Shader>();
+        c->light_shader->set_graph(std::move(graph));
+        c->light_shader->tag_update(c->scene);
+      }
+      set_shader(light, c->light_shader);
       light->set_use_mis(true);
       object->set_geometry(light);
     }
