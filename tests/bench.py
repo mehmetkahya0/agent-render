@@ -1,10 +1,12 @@
 """Timings and stability on a real scene: bench.py speed|soak <scene.glb> [iterations]"""
-import ctypes, json, pathlib, random, statistics, subprocess, sys, time
+import ctypes, json, os, pathlib, random, statistics, subprocess, sys, time
 from ctypes import wintypes
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EXE = str(ROOT / "dist/agent-render.exe")
-OUT = str(ROOT.parent / "bench" / "bench.png")
+EXE = os.environ.get("AGENT_RENDER_EXE", str(ROOT / "dist/agent-render.exe"))
+os.environ.setdefault("AGENT_RENDER_DATA", str(ROOT.parent / "bench" / "speed-data"))
+os.environ["AGENT_RENDER_SESSION"] = "benchmark"
+OUT = str(pathlib.Path(os.environ["AGENT_RENDER_DATA"]) / "bench.png")
 
 
 def run(command, **args):
@@ -93,7 +95,12 @@ def soak(scene, n):
     print("same process:", s["pid"] == pid, "renders:", s["renders"])
 
 
-if sys.argv[1] == "speed":
-    speed(sys.argv[2])
-else:
-    soak(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 200)
+try:
+    if sys.argv[1] == "speed":
+        speed(sys.argv[2])
+    elif sys.argv[1] == "soak":
+        soak(sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 200)
+    else:
+        raise SystemExit("expected speed or soak")
+finally:
+    run("stop")

@@ -11,7 +11,7 @@ exposure, samples = float(exposure), int(samples)
 W, H = 1280, 720
 out = pathlib.Path(out)
 out.mkdir(parents=True, exist_ok=True)
-EXE = str(pathlib.Path(__file__).resolve().parents[1] / "dist/agent-render.exe")
+EXE = os.environ.get("AGENT_RENDER_EXE", str(pathlib.Path(__file__).resolve().parents[1] / "dist/agent-render.exe"))
 
 with open(scene_path, "rb") as f:
     f.seek(12)
@@ -72,7 +72,7 @@ def run(data, command, **args):
     # Blender's own environment must not reach the program under test.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("OCIO", "PYTHON"))}
     env["AGENT_RENDER_DATA"] = str(out / data)
-    p = subprocess.run([EXE, command, "-"], input=json.dumps(args), capture_output=True, text=True, env=env)
+    p = subprocess.run([EXE, command, "-"], input=json.dumps(args), capture_output=True, text=True, encoding="utf8", env=env)
     reply = json.loads(p.stdout)
     if not reply["ok"]:
         raise SystemExit(str(reply))
@@ -115,3 +115,5 @@ print("BLOCKS mean abs difference per 80 px (x1000)")
 print((blocks * 1000).round().astype(int))
 o = oiio.ImageBuf(np.clip(d * 8, 0, 1).astype(np.float32)[..., None])
 o.write(str(out / "difference_x8.png"), "uint8")
+if samples >= 1024 and min(psnr(a, b), psnr(c, read("blender_nolook.png"))) < 40:
+    raise RuntimeError("Expected at least 40 dB on the reference scenes")

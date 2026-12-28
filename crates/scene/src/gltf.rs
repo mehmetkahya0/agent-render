@@ -3,7 +3,7 @@ use crate::*;
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// Lumens per watt used by the glTF "spec" light units, as in Blender.
@@ -31,7 +31,7 @@ fn io(path: &Path, e: std::io::Error) -> Error {
 }
 
 fn num(v: &Value, default: f32) -> f32 {
-    v.as_f64().map_or(default, |x| x as f32)
+    v.as_f64().map(|x| x as f32).filter(|x| x.is_finite()).unwrap_or(default)
 }
 
 fn nums<const N: usize>(v: &Value, default: [f32; N]) -> [f32; N] {
@@ -45,8 +45,41 @@ fn index(v: &Value) -> Option<usize> {
     v.as_u64().map(|i| i as usize)
 }
 
-fn list<'a>(v: &'a Value) -> &'a [Value] {
+fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], |a| a)
+}
+
+/// Name-based commands need stable handles. Reserve all original labels first
+/// so repeated "Cube" nodes never steal a real node's "Cube.001" label.
+fn unique_names<'a>(names: impl Iterator<Item = &'a mut String>, fallback: &str) -> usize {
+    let names: Vec<_> = names.collect();
+    let mut reserved: HashSet<_> = names.iter().map(|n| n.to_string()).collect();
+    let mut next = HashMap::<String, usize>::new();
+    let mut seen = HashSet::new();
+    let mut changed = 0;
+    for (i, name) in names.into_iter().enumerate() {
+        if name.trim().is_empty() {
+            *name = format!("{fallback}_{i}");
+            changed += 1;
+            if reserved.insert(name.clone()) {
+                continue;
+            }
+        } else if seen.insert(name.clone()) {
+            continue;
+        } else {
+            changed += 1;
+        }
+        let counter = next.entry(name.clone()).or_default();
+        loop {
+            *counter += 1;
+            let candidate = format!("{name}.{:03}", *counter);
+            if reserved.insert(candidate.clone()) {
+                *name = candidate;
+                break;
+            }
+        }
+    }
+    changed
 }
 
 struct Loader<'a> {
@@ -75,10 +108,13 @@ pub fn load(path: &Path, texture_dir: &Path) -> Result<Document> {
                 format!("{name} is required by the file; export without geometry compression"),
             ));
         }
+        if !SUPPORTED.contains(&name) {
+            return Err(Error::new("unsupported_extension", format!("{name} is required by the file")));
+        }
     }
     let mut loader = Loader {
         json: &json,
-        dir: path.parent().unwrap_or(Path::new(".")),
+        dir: path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")),
         buffers: Vec::new(),
         texture_dir,
         images: HashMap::new(),
@@ -96,16 +132,26 @@ fn split(data: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
         let b = data.get(at..at + 4).ok_or_else(|| bad("truncated GLB"))?;
         Ok(u32::from_le_bytes(b.try_into().unwrap()) as usize)
     };
+    if word(4)? != 2 || word(8)? != data.len() || !data.len().is_multiple_of(4) {
+        return Err(bad("invalid GLB version or length"));
+    }
     let (mut at, mut json, mut bin) = (12, None, None);
     while at + 8 <= data.len() {
         let (len, kind) = (word(at)?, word(at + 4)?);
+        if !len.is_multiple_of(4) || (at == 12 && kind != 0x4E4F534A) {
+            return Err(bad("invalid GLB chunk alignment or order"));
+        }
         let chunk = data.get(at + 8..at + 8 + len).ok_or_else(|| bad("truncated GLB chunk"))?;
         match kind {
             0x4E4F534A if json.is_none() => json = Some(chunk),
             0x004E4942 if bin.is_none() => bin = Some(chunk),
+            0x4E4F534A | 0x004E4942 => return Err(bad("duplicate GLB chunk")),
             _ => {}
         }
-        at += 8 + len.next_multiple_of(4);
+        at += 8 + len;
+    }
+    if at != data.len() {
+        return Err(bad("incomplete GLB chunk"));
     }
     Ok((json.ok_or_else(|| bad("GLB has no JSON chunk"))?, bin))
 }
@@ -156,20 +202,34 @@ impl Loader<'_> {
                 .decode(data)
                 .map_err(|e| bad(format!("bad base64: {e}")));
         }
-        if uri.contains("://") {
-            return Err(bad(format!("remote URI not allowed: {uri}")));
+        // Validate after decoding so encoded drive letters, UNC paths and parent
+        // components cannot turn a model into a request for an unrelated file.
+        let decoded = percent_decode(uri).replace('\\', "/");
+        if decoded.contains(':') || decoded.starts_with('/') || decoded.split('/').any(|c| c == "..") {
+            return Err(bad("expected a relative URI within the glTF folder"));
         }
-        let path = self.dir.join(percent_decode(uri));
-        std::fs::read(&path).map_err(|e| io(&path, e))
+        let path = self.dir.join(decoded);
+        let root = self.dir.canonicalize().map_err(|e| io(self.dir, e))?;
+        let resolved = path.canonicalize().map_err(|e| io(&path, e))?;
+        if !resolved.starts_with(root) || !resolved.is_file() {
+            return Err(bad("glTF resource must be a file within the glTF folder"));
+        }
+        std::fs::read(&resolved).map_err(|e| io(&path, e))
     }
 
     fn load_buffers(&mut self, bin: Option<&[u8]>) -> Result<()> {
         for (i, buffer) in list(&self.json["buffers"]).iter().enumerate() {
-            let data = match buffer["uri"].as_str() {
+            let mut data = match buffer["uri"].as_str() {
                 Some(uri) => self.fetch(uri)?,
                 None if i == 0 => bin.ok_or_else(|| bad("missing GLB binary chunk"))?.to_vec(),
                 None => return Err(bad(format!("buffer {i} has no data"))),
             };
+            let size = index(&buffer["byteLength"]).ok_or_else(|| bad("buffer without length"))?;
+            if size == 0 || size > data.len() {
+                return Err(bad(format!("invalid size for buffer {i}")));
+            }
+            // A GLB BIN chunk may contain up to three trailing padding bytes.
+            data.truncate(size);
             self.buffers.push(data);
         }
         Ok(())
@@ -207,6 +267,9 @@ impl Loader<'_> {
             _ => return Err(bad(format!("unknown component type {kind}"))),
         };
         let (bytes, stride) = self.view(view, offset)?;
+        if stride != 0 && (stride < size * comps || stride > 252 || !stride.is_multiple_of(4)) {
+            return Err(bad("invalid accessor stride"));
+        }
         let stride = if stride == 0 { size * comps } else { stride };
         let needed = count.checked_sub(1).map_or(Some(0), |n| {
             n.checked_mul(stride).and_then(|n| n.checked_add(size * comps))
@@ -225,7 +288,13 @@ impl Loader<'_> {
                     5122 => int(i16::from_le_bytes([b[0], b[1]]) as f64, 32767.0),
                     5123 => int(u16::from_le_bytes([b[0], b[1]]) as f64, 65535.0),
                     5125 => int(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64, 4294967295.0),
-                    _ => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+                    _ => {
+                        let x = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        if !x.is_finite() {
+                            return Err(bad("accessor has non-finite values"));
+                        }
+                        x as f64
+                    }
                 });
             }
         }
@@ -241,21 +310,34 @@ impl Loader<'_> {
         let count = index(&a["count"]).ok_or_else(|| bad("accessor without count"))?;
         let kind = a["componentType"].as_u64().unwrap_or(0);
         let normalized = a["normalized"].as_bool().unwrap_or(false);
+        // A sparse accessor can claim arbitrary capacity even when backed by
+        // only a few bytes. Bound the expanded representation before allocation.
+        if count == 0 || count > 64 * 1024 * 1024 / comps {
+            return Err(bad("invalid accessor count or expanded accessor larger than 512 MiB"));
+        }
+        if comps == 1 && (!matches!(kind, 5121 | 5123 | 5125) || normalized) {
+            return Err(bad("indices must be unsigned integers"));
+        }
         let offset = index(&a["byteOffset"]).unwrap_or(0);
         let mut out = match index(&a["bufferView"]) {
             Some(view) => self.elements(view, offset, count, kind, comps, normalized)?,
-            None if count > 100_000_000 => return Err(bad("accessor is too large")),
             None => vec![0.0; count * comps],
         };
         let sparse = &a["sparse"];
         if let Some(n) = index(&sparse["count"]) {
+            let index_type = sparse["indices"]["componentType"].as_u64().unwrap_or(0);
+            if n == 0 || n > count || !matches!(index_type, 5121 | 5123 | 5125) {
+                return Err(bad("invalid sparse index type or count"));
+            }
             let read = |part: &Value, kind: u64, comps: usize, normalized: bool| {
                 let view = index(&part["bufferView"]).ok_or_else(|| bad("bad sparse accessor"))?;
                 let offset = index(&part["byteOffset"]).unwrap_or(0);
                 self.elements(view, offset, n, kind, comps, normalized)
             };
-            let indices = &sparse["indices"];
-            let at = read(indices, indices["componentType"].as_u64().unwrap_or(0), 1, false)?;
+            let at = read(&sparse["indices"], index_type, 1, false)?;
+            if at.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(bad("sparse indices must be strictly increasing"));
+            }
             let values = read(&sparse["values"], kind, comps, normalized)?;
             for (i, at) in at.iter().enumerate() {
                 let at = *at as usize * comps;
@@ -304,9 +386,7 @@ impl Loader<'_> {
                     let path = self.texture_dir.join(format!("{hex}.{ext}"));
                     let size = std::fs::metadata(&path).map(|m| m.len()).ok();
                     if size != Some(bytes.len() as u64) {
-                        std::fs::create_dir_all(self.texture_dir)
-                            .and_then(|_| std::fs::write(&path, &bytes))
-                            .map_err(|e| io(&path, e))?;
+                        export::write_atomic(&path, &bytes)?;
                     }
                     Some(path)
                 }
@@ -371,6 +451,7 @@ impl Loader<'_> {
     fn material(&mut self, id: usize, m: &Value) -> Result<Material> {
         let pbr = &m["pbrMetallicRoughness"];
         let ext = &m["extensions"];
+        let extra = &m["extras"]["agent_render"];
         let coat = &ext["KHR_materials_clearcoat"];
         let specular = &ext["KHR_materials_specular"];
         let transmission = &ext["KHR_materials_transmission"];
@@ -380,17 +461,17 @@ impl Loader<'_> {
         }
         Ok(Material {
             name: m["name"].as_str().map_or_else(|| format!("material_{id}"), str::to_owned),
-            base: nums(&pbr["baseColorFactor"], [1.0; 4]),
+            base: nums(&extra["base"], nums(&pbr["baseColorFactor"], [1.0; 4])),
             metallic: num(&pbr["metallicFactor"], 1.0),
             roughness: num(&pbr["roughnessFactor"], 1.0),
             ior: num(&ext["KHR_materials_ior"]["ior"], 1.5),
-            specular: num(&specular["specularFactor"], 1.0),
+            specular: num(&extra["specular"], num(&specular["specularFactor"], 1.0)),
             specular_tint: nums(&specular["specularColorFactor"], [1.0; 3]),
             transmission: num(&transmission["transmissionFactor"], 0.0),
             coat: num(&coat["clearcoatFactor"], 0.0),
             coat_roughness: num(&coat["clearcoatRoughnessFactor"], 0.0),
-            emission: nums(&m["emissiveFactor"], [0.0; 3]),
-            emission_strength: num(strength, 1.0),
+            emission: nums(&extra["emission"], nums(&m["emissiveFactor"], [0.0; 3])),
+            emission_strength: num(&extra["emission_strength"], num(strength, 1.0)),
             alpha: match m["alphaMode"].as_str() {
                 Some("MASK") => Alpha::Mask,
                 Some("BLEND") => Alpha::Blend,
@@ -439,8 +520,11 @@ impl Loader<'_> {
         if raw.iter().any(|i| *i as usize >= n) {
             return Err(bad("vertex index out of range"));
         }
+        if raw.len() < 3 || (mode == 4 && !raw.len().is_multiple_of(3)) {
+            return Err(bad("incomplete triangle data"));
+        }
         let indices = match mode {
-            4 => raw[..raw.len() / 3 * 3].to_vec(),
+            4 => raw,
             5 => (2..raw.len())
                 .flat_map(|i| {
                     let (a, b) = if i % 2 == 0 { (i - 2, i - 1) } else { (i - 1, i - 2) };
@@ -451,10 +535,18 @@ impl Loader<'_> {
         };
         let normals = self.vectors::<3>(&attrs["NORMAL"])?;
         let mut uv = [None, None];
+        let fallback = index(&p["extras"]["agent_render"]["fallback_uv"]).unwrap_or(0);
         for (i, slot) in uv.iter_mut().enumerate() {
             *slot = self
                 .vectors::<2>(&attrs[format!("TEXCOORD_{i}")])?
                 .map(|uv| uv.into_iter().map(|[u, v]| [u, 1.0 - v]).collect::<Vec<_>>());
+            // Preserve the original missing-UV warning on round-trip. Keep
+            // genuine coordinates if a third-party tool edited the layer.
+            if (fallback & (1 << i)) != 0 && slot.as_ref().is_some_and(|coords|
+                coords.len() == n && coords.iter().all(|p| *p == [0.0, 0.0]))
+            {
+                *slot = None;
+            }
         }
         if normals.as_ref().is_some_and(|v| v.len() != n)
             || uv.iter().flatten().any(|v| v.len() != n)
@@ -513,22 +605,28 @@ impl Loader<'_> {
         }
     }
 
-    fn node_transform(&mut self, n: &Value) -> Trs {
+    fn node_transform(&mut self, n: &Value) -> Result<Trs> {
         if n["matrix"].is_array() {
             let m = Mat4::from_cols_array(&nums(&n["matrix"], Mat4::IDENTITY.to_cols_array()));
+            if m.determinant() == 0.0 || !m.determinant().is_finite() {
+                return Err(bad("singular or non-finite node matrix"));
+            }
             let (scale, rotation, translation) = m.to_scale_rotation_translation();
             let trs = Trs { translation, rotation, scale };
             if !trs.matrix().abs_diff_eq(m, 1e-3 * scale.abs().max_element().max(1.0)) {
                 self.warn("sheared_transform", "a sheared node matrix was approximated");
             }
-            return trs;
+            return Ok(trs);
         }
         let q = Quat::from_array(nums(&n["rotation"], [0.0, 0.0, 0.0, 1.0]));
-        Trs {
-            translation: nums(&n["translation"], [0.0; 3]).into(),
-            rotation: if q.length_squared() > 1e-12 { q.normalize() } else { Quat::IDENTITY },
-            scale: nums(&n["scale"], [1.0; 3]).into(),
+        if q.length_squared() < 1e-12 || !q.length_squared().is_finite() {
+            return Err(bad("invalid rotation quaternion"));
         }
+        Ok(Trs {
+            translation: nums(&n["translation"], [0.0; 3]).into(),
+            rotation: q.normalize(),
+            scale: nums(&n["scale"], [1.0; 3]).into(),
+        })
     }
 
     fn document(mut self) -> Result<Document> {
@@ -570,6 +668,9 @@ impl Loader<'_> {
         // Only the active scene is loaded, depth first.
         let nodes = list(&json["nodes"]);
         let scene = &json["scenes"][index(&json["scene"]).unwrap_or(0)];
+        if !json["scene"].is_null() && !scene.is_object() {
+            return Err(bad("default scene does not exist"));
+        }
         if list(&json["scenes"]).len() > 1 {
             self.warn("ignored_scenes", "only the default scene was loaded");
         }
@@ -584,13 +685,17 @@ impl Loader<'_> {
         let roots: Vec<usize> = if scene.is_object() {
             list(&scene["nodes"]).iter().filter_map(index).collect()
         } else {
-            let children: Vec<usize> =
-                nodes.iter().flat_map(|n| list(&n["children"])).filter_map(index).collect();
-            (0..nodes.len()).filter(|i| !children.contains(i)).collect()
+            let mut child = vec![false; nodes.len()];
+            for id in nodes.iter().flat_map(|n| list(&n["children"])).filter_map(index) {
+                *child.get_mut(id).ok_or_else(|| bad("child node does not exist"))? = true;
+            }
+            (0..nodes.len()).filter(|i| !child[*i]).collect()
         };
-        let mut stack: Vec<(usize, Option<usize>)> =
-            roots.into_iter().rev().map(|i| (i, None)).collect();
-        while let Some((id, parent)) = stack.pop() {
+        let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, None, 0)).collect();
+        while let Some((id, parent, depth)) = stack.pop() {
+            if depth > 256 {
+                return Err(bad("node hierarchy exceeds 256 parents"));
+            }
             let n = nodes.get(id).ok_or_else(|| bad(format!("node {id} does not exist")))?;
             if std::mem::replace(&mut seen[id], true) {
                 return Err(bad(format!("node {id} is used twice")));
@@ -606,6 +711,9 @@ impl Loader<'_> {
             if let Some(l) = &mut light {
                 l.radius = num(&extra["light"]["radius"], l.radius);
                 l.sun_angle = num(&extra["light"]["sun_angle"], l.sun_angle);
+                l.color = nums(&extra["light"]["color"], l.color);
+                l.power = num(&extra["light"]["power"], l.power);
+                l.spot_blend = num(&extra["light"]["spot_blend"], l.spot_blend).clamp(0.0, 1.0);
             }
             let area = &extra["light"]["area"];
             if area.is_object() {
@@ -617,15 +725,24 @@ impl Loader<'_> {
                     ..Default::default()
                 });
             }
-            let mut camera = index(&n["camera"]).map(|c| self.camera(c));
+            let camera_id = index(&n["camera"]);
+            if camera_id.is_some_and(|c| c >= list(&json["cameras"]).len()) {
+                return Err(bad(format!("node {id} uses a missing camera")));
+            }
+            let mut camera = camera_id.map(|c| self.camera(c));
             if let Some(c) = &mut camera {
                 c.aperture_radius = num(&extra["camera"]["aperture_radius"], c.aperture_radius);
                 c.focus_distance = num(&extra["camera"]["focus_distance"], c.focus_distance);
+                if c.znear < 0.0 || c.znear >= c.zfar || c.ortho.is_some_and(|y| y <= 0.0)
+                    || c.yfov <= 0.0 || c.yfov >= std::f32::consts::PI
+                {
+                    return Err(bad(format!("invalid camera projection on node {id}")));
+                }
             }
             let node = Node {
                 name: n["name"].as_str().map_or_else(|| format!("node_{id}"), str::to_owned),
                 parent,
-                local: self.node_transform(n),
+                local: self.node_transform(n)?,
                 mesh,
                 light,
                 camera,
@@ -636,7 +753,15 @@ impl Loader<'_> {
             if active_camera == Some(id) && doc.nodes[me].camera.is_some() {
                 doc.active_camera = Some(me);
             }
-            stack.extend(list(&n["children"]).iter().rev().filter_map(index).map(|c| (c, Some(me))));
+            stack.extend(list(&n["children"]).iter().rev().filter_map(index).map(|c| (c, Some(me), depth + 1)));
+        }
+        if !scene.is_object() && seen.contains(&false) {
+            return Err(bad("node hierarchy contains a cycle"));
+        }
+        let changed = unique_names(doc.nodes.iter_mut().map(|n| &mut n.name), "node")
+            + unique_names(doc.materials.iter_mut().map(|m| &mut m.name), "material");
+        if changed > 0 {
+            self.warn("renamed_items", format!("{changed} empty or duplicate names changed. Use inspect to see assigned names."));
         }
         doc.warnings = self
             .warnings
@@ -655,7 +780,7 @@ mod tests {
     use serde_json::json;
 
     fn load_json(name: &str, value: Value) -> Result<Document> {
-        let dir = std::env::temp_dir().join("agent-render-gltf-tests");
+        let dir = std::env::temp_dir().join(format!("agent-render-gltf-tests-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{name}.gltf"));
         std::fs::write(&path, value.to_string()).unwrap();
@@ -757,5 +882,79 @@ mod tests {
         assert_eq!(load_json("draco", j).unwrap_err().code, "unsupported_extension");
         let missing = load(Path::new("D:/no/such.glb"), Path::new("D:/no"));
         assert_eq!(missing.unwrap_err().code, "file_not_found");
+    }
+
+    #[test]
+    fn duplicate_labels_do_not_hide_the_originals() {
+        let mut j = triangle();
+        j["nodes"] = json!([
+            {"name":"Cube", "mesh":0}, {"name":"Cube", "mesh":0},
+            {"name":"Cube.001"}, {"name":""}, {"name":"node_3"}
+        ]);
+        j["scenes"][0]["nodes"] = json!([0, 1, 2, 3, 4]);
+        let d = load_json("names", j).unwrap();
+        let names: Vec<_> = d.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Cube", "Cube.002", "Cube.001", "node_3.001", "node_3"]);
+        assert_eq!(d.warnings[0].code, "renamed_items");
+    }
+
+    #[test]
+    fn bad_glb_headers_and_chunk_lengths_are_rejected() {
+        let good = b"glTF\x02\0\0\0\x18\0\0\0\x04\0\0\0JSON{}  ";
+        assert_eq!(split(good).unwrap().0, b"{}  ");
+        for (i, x) in [(4, 1), (8, 0), (12, 3), (12, 8), (16, b'X')] {
+            let mut data = *good;
+            data[i] = x;
+            assert_eq!(split(&data).unwrap_err().code, "bad_gltf");
+        }
+    }
+
+    #[test]
+    fn invalid_ranges_and_structures_fail_before_upload() {
+        let mut j = triangle();
+        j["extensionsRequired"] = json!(["VENDOR_missing"]);
+        assert_eq!(load_json("unknown_required", j).unwrap_err().code, "unsupported_extension");
+        let mut j = triangle();
+        j["buffers"][0]["byteLength"] = json!(61);
+        assert_eq!(load_json("buffer_size", j).unwrap_err().code, "bad_gltf");
+        let mut j = triangle();
+        j["bufferViews"][0]["byteStride"] = json!(4);
+        assert_eq!(load_json("short_stride", j).unwrap_err().code, "bad_gltf");
+        let mut j = triangle();
+        j["accessors"][0]["sparse"] = json!({"count": 1, "indices":{"componentType":5126}});
+        assert_eq!(load_json("float_index", j).unwrap_err().code, "bad_gltf");
+        let mut j = triangle();
+        j["nodes"][0]["camera"] = json!(0);
+        assert_eq!(load_json("camera", j).unwrap_err().code, "bad_gltf");
+        let mut j = triangle();
+        j["nodes"][1]["children"] = json!([0]);
+        j["scenes"] = Value::Null;
+        j["scene"] = Value::Null;
+        assert_eq!(load_json("rootless_cycle", j).unwrap_err().code, "bad_gltf");
+        let mut j = triangle();
+        j["nodes"] = (0..258).map(|i| json!({"children":[i+1]})).collect();
+        assert!(load_json("depth", j).unwrap_err().message.contains("256"));
+        let mut j = triangle();
+        let bytes = [f32::NAN; 15].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        j["buffers"][0]["uri"] = json!(format!("data:application/octet-stream;base64,{data}"));
+        assert_eq!(load_json("nan", j).unwrap_err().code, "bad_gltf");
+    }
+
+    #[test]
+    fn external_files_must_stay_in_model_directory() {
+        for path in ["%2e%2e/file.bin", "%2F%2Fserver/share", "file:///X", "C%3A/read.bin"] {
+            let mut j = triangle();
+            j["buffers"][0]["uri"] = json!(path);
+            assert_eq!(load_json("path", j).unwrap_err().code, "bad_gltf");
+        }
+        let dir = std::env::temp_dir().join(format!("agent-render-gltf-tests-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("model")).unwrap();
+        let mut j = triangle();
+        let uri = j["buffers"][0]["uri"].as_str().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(uri.split_once(',').unwrap().1).unwrap();
+        std::fs::write(dir.join("model/ışık 1.bin"), bytes).unwrap();
+        j["buffers"][0]["uri"] = json!("model/ışık%201.bin");
+        assert_eq!(load_json("relative", j).unwrap().meshes.len(), 1);
     }
 }

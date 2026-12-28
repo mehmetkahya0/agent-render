@@ -1,7 +1,7 @@
 # Builds the CUDA kernels for every RTX generation: 20 (sm_75), 30 (sm_86), 40 (sm_89), 50 (sm_120),
 # and one PTX that the driver can translate for later cards. Resumes where it stopped.
-$root = if ($env:AGENT_RENDER_ROOT) { $env:AGENT_RENDER_ROOT } else { 'D:\agent-render' }
-. "$root\scripts\env.ps1"
+$root = if ($env:AGENT_RENDER_ROOT) { $env:AGENT_RENDER_ROOT } else { (Split-Path (Split-Path $PSScriptRoot)) }
+. "$PSScriptRoot\env.ps1"
 $vs = 'C:\Program Files\Microsoft Visual Studio\2022\Community'
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>nul && set" | ForEach-Object {
     if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] }

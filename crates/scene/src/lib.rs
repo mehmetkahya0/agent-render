@@ -2,6 +2,7 @@
 pub mod agx;
 pub mod export;
 pub mod gltf;
+pub mod modeling;
 pub mod shapes;
 
 use glam::{Mat4, Quat, Vec3};

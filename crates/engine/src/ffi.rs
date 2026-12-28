@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::ptr::null;
 
-const ABI_VERSION: i32 = 1;
+const ABI_VERSION: i32 = 2;
 
 #[repr(C)]
 struct Tex {
@@ -91,6 +91,7 @@ pub struct RenderParams {
     pub glossy_bounces: i32,
     pub transmission_bounces: i32,
     pub transparent_bounces: i32,
+    pub transparent: i32,
 }
 
 impl RenderParams {
@@ -109,6 +110,7 @@ impl RenderParams {
             glossy_bounces: 4,
             transmission_bounces: 12,
             transparent_bounces: 8,
+            transparent: 0,
         }
     }
 }
@@ -149,6 +151,7 @@ api! {
     ar_mesh: fn(*mut Ctx, *const Mesh, i32, *mut i32) -> i32;
     ar_mesh_remove: fn(*mut Ctx, i32) -> i32;
     ar_object: fn(*mut Ctx, i32, *const f32, i32, *mut i32) -> i32;
+    ar_object_remove: fn(*mut Ctx, i32) -> i32;
     ar_light: fn(*mut Ctx, *const CLight, *const f32, i32, *mut i32) -> i32;
     ar_light_remove: fn(*mut Ctx, i32) -> i32;
     ar_camera: fn(*mut Ctx, *const CCamera) -> i32;
@@ -168,7 +171,10 @@ fn cstr(s: &str) -> Result<CString> {
 }
 
 fn path_str(p: &Path) -> Result<CString> {
-    cstr(p.to_str().ok_or_else(|| Error::new("bad_path", "path is not valid Unicode"))?)
+    cstr(
+        p.to_str()
+            .ok_or_else(|| Error::new("bad_path", "path is not valid Unicode"))?,
+    )
 }
 
 /// Our scenes are Y up like glTF, Cycles is fed Z up like Blender.
@@ -188,13 +194,22 @@ impl Cycles {
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join("cycles_bridge.dll");
         let api = Api::load(&path).map_err(|e| {
-            Error::new("engine_missing", format!("cannot load {}: {e}", path.display()))
+            Error::new(
+                "engine_missing",
+                format!("cannot load {}: {e}", path.display()),
+            )
         })?;
         // SAFETY: no arguments.
         if unsafe { (api.ar_abi_version)() } != ABI_VERSION {
-            return Err(Error::new("engine_mismatch", "cycles_bridge.dll has another version"));
+            return Err(Error::new(
+                "engine_mismatch",
+                "cycles_bridge.dll has another version",
+            ));
         }
-        Ok(Self { api, ctx: std::ptr::null_mut() })
+        Ok(Self {
+            api,
+            ctx: std::ptr::null_mut(),
+        })
     }
 
     fn check(&self, code: i32) -> Result<()> {
@@ -202,7 +217,9 @@ impl Cycles {
             return Ok(());
         }
         // SAFETY: ar_error returns a NUL-terminated string valid until the next call.
-        let text = unsafe { CStr::from_ptr((self.api.ar_error)()) }.to_string_lossy().into_owned();
+        let text = unsafe { CStr::from_ptr((self.api.ar_error)()) }
+            .to_string_lossy()
+            .into_owned();
         Err(Error::new("engine_error", text))
     }
 
@@ -211,8 +228,7 @@ impl Cycles {
         self.close();
         let (kernels, cache) = (path_str(kernels)?, path_str(cache)?);
         // SAFETY: valid strings and out pointer.
-        let code =
-            unsafe { (self.api.ar_create)(kernels.as_ptr(), cache.as_ptr(), &mut self.ctx) };
+        let code = unsafe { (self.api.ar_create)(kernels.as_ptr(), cache.as_ptr(), &mut self.ctx) };
         self.check(code)
     }
 
@@ -233,7 +249,9 @@ impl Cycles {
             return String::new();
         }
         // SAFETY: ctx is live.
-        unsafe { CStr::from_ptr((self.api.ar_device)(self.ctx)) }.to_string_lossy().into_owned()
+        unsafe { CStr::from_ptr((self.api.ar_device)(self.ctx)) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     pub fn material(&self, m: &Material, id: &mut i32) -> Result<()> {
@@ -303,9 +321,12 @@ impl Cycles {
     pub fn object(&self, mesh: i32, world: Mat4, visible: bool, id: &mut i32) -> Result<()> {
         let t = rows(world);
         // SAFETY: `t` has 12 floats.
-        self.check(unsafe {
-            (self.api.ar_object)(self.ctx, mesh, t.as_ptr(), visible as i32, id)
-        })
+        self.check(unsafe { (self.api.ar_object)(self.ctx, mesh, t.as_ptr(), visible as i32, id) })
+    }
+
+    pub fn object_remove(&self, id: i32) -> Result<()> {
+        // SAFETY: unknown ids are rejected by the bridge.
+        self.check(unsafe { (self.api.ar_object_remove)(self.ctx, id) })
     }
 
     pub fn light(&self, l: &Light, world: Mat4, visible: bool, id: &mut i32) -> Result<()> {
@@ -321,9 +342,7 @@ impl Cycles {
         };
         let t = rows(without_scale(world));
         // SAFETY: `c` and `t` outlive the call.
-        self.check(unsafe {
-            (self.api.ar_light)(self.ctx, &c, t.as_ptr(), visible as i32, id)
-        })
+        self.check(unsafe { (self.api.ar_light)(self.ctx, &c, t.as_ptr(), visible as i32, id) })
     }
 
     pub fn light_remove(&self, id: i32) -> Result<()> {

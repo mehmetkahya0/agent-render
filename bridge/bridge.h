@@ -7,7 +7,7 @@
 #else
 #  define AR_API extern "C" __declspec(dllimport)
 #endif
-#define AR_ABI_VERSION 1
+#define AR_ABI_VERSION 2
 
 typedef struct ArCtx ArCtx;
 
@@ -56,6 +56,7 @@ typedef struct ArRender {
   int32_t width, height, samples, denoise, adaptive, seed;
   float threshold;
   int32_t max_bounces, diffuse_bounces, glossy_bounces, transmission_bounces, transparent_bounces;
+  int32_t transparent;
 } ArRender;
 
 AR_API int32_t ar_abi_version(void);

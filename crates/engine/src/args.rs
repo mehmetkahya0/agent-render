@@ -15,8 +15,14 @@ fn wrong(key: &str, expected: &str, got: &Value) -> Error {
 impl Args {
     pub fn new(value: Value) -> Result<Self> {
         match value {
-            Value::Object(map) => Ok(Self { map, known: Vec::new() }),
-            Value::Null => Ok(Self { map: Map::new(), known: Vec::new() }),
+            Value::Object(map) => Ok(Self {
+                map,
+                known: Vec::new(),
+            }),
+            Value::Null => Ok(Self {
+                map: Map::new(),
+                known: Vec::new(),
+            }),
             other => Err(wrong("arguments", "a JSON object", &other)),
         }
     }
@@ -29,17 +35,20 @@ impl Args {
     pub fn string(&mut self, key: &'static str) -> Result<Option<String>> {
         match self.take(key) {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) if !s.is_empty() => Ok(Some(s)),
+            Some(Value::String(s)) if !s.is_empty() && !s.contains('\0') => Ok(Some(s)),
             Some(v) => Err(wrong(key, "a non-empty string", &v)),
         }
     }
 
     pub fn required(&mut self, key: &'static str) -> Result<String> {
-        self.string(key)?.ok_or_else(|| Error::new("missing_field", format!("{key} is required")))
+        self.string(key)?
+            .ok_or_else(|| Error::new("missing_field", format!("{key} is required")))
     }
 
     pub fn number(&mut self, key: &'static str, min: f32, max: f32) -> Result<Option<f32>> {
-        let Some(v) = self.take(key) else { return Ok(None) };
+        let Some(v) = self.take(key) else {
+            return Ok(None);
+        };
         match v.as_f64().map(|x| x as f32) {
             Some(x) if x.is_finite() && (min..=max).contains(&x) => Ok(Some(x)),
             _ => Err(wrong(key, &format!("a number from {min} to {max}"), &v)),
@@ -47,7 +56,9 @@ impl Args {
     }
 
     pub fn integer(&mut self, key: &'static str, min: i64, max: i64) -> Result<Option<i32>> {
-        let Some(v) = self.take(key) else { return Ok(None) };
+        let Some(v) = self.take(key) else {
+            return Ok(None);
+        };
         match v.as_i64() {
             Some(x) if (min..=max).contains(&x) => Ok(Some(x as i32)),
             _ => Err(wrong(key, &format!("an integer from {min} to {max}"), &v)),
@@ -55,14 +66,22 @@ impl Args {
     }
 
     pub fn boolean(&mut self, key: &'static str) -> Result<Option<bool>> {
-        let Some(v) = self.take(key) else { return Ok(None) };
-        v.as_bool().map(Some).ok_or_else(|| wrong(key, "true or false", &v))
+        let Some(v) = self.take(key) else {
+            return Ok(None);
+        };
+        v.as_bool()
+            .map(Some)
+            .ok_or_else(|| wrong(key, "true or false", &v))
     }
 
     pub fn floats<const N: usize>(&mut self, key: &'static str) -> Result<Option<[f32; N]>> {
-        let Some(v) = self.take(key) else { return Ok(None) };
+        let Some(v) = self.take(key) else {
+            return Ok(None);
+        };
         let parsed = v.as_array().filter(|a| a.len() == N).map(|a| {
-            a.iter().map(|x| x.as_f64().map_or(f32::NAN, |x| x as f32)).collect::<Vec<_>>()
+            a.iter()
+                .map(|x| x.as_f64().map_or(f32::NAN, |x| x as f32))
+                .collect::<Vec<_>>()
         });
         match parsed {
             Some(a) if a.iter().all(|x| x.is_finite()) => Ok(Some(std::array::from_fn(|i| a[i]))),
@@ -107,30 +126,46 @@ impl Args {
                 .filter(|h| h.len() == 6 && h.is_ascii())
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .ok_or_else(|| {
-                    wrong(key, "3 linear numbers or \"#rrggbb\"", &Value::String(s.clone()))
+                    wrong(
+                        key,
+                        "3 linear numbers or \"#rrggbb\"",
+                        &Value::String(s.clone()),
+                    )
                 })?;
             self.take(key);
             return Ok(Some([16, 8, 0].map(|shift| {
                 let v = (hex >> shift & 255) as f32 / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
             })));
         }
         let color = self.floats::<3>(key)?;
         if color.is_some_and(|c| c.iter().any(|v| *v < 0.0)) {
-            return Err(Error::new("bad_value", format!("{key} must not be negative")));
+            return Err(Error::new(
+                "bad_value",
+                format!("{key} must not be negative"),
+            ));
         }
         Ok(color)
     }
 
     /// Must be called before anything is changed.
     pub fn finish(&mut self) -> Result<()> {
-        let Some(unknown) = self.map.keys().next() else { return Ok(()) };
+        let Some(unknown) = self.map.keys().next() else {
+            return Ok(());
+        };
         let mut known = self.known.clone();
         known.sort_unstable();
         known.dedup();
         Err(Error::new(
             "unknown_field",
-            format!("{unknown} is not valid here; accepted: {}", known.join(", ")),
+            format!(
+                "{unknown} is not valid here; accepted: {}",
+                known.join(", ")
+            ),
         ))
     }
 }

@@ -1,6 +1,6 @@
 # Builds cycles_bridge.dll inside the existing Cycles build tree. The Cycles source is not modified.
-$root = if($env:AGENT_RENDER_ROOT){ $env:AGENT_RENDER_ROOT } else { 'D:\agent-render' }
-. "$root\scripts\env.ps1"
+$root = if($env:AGENT_RENDER_ROOT){ $env:AGENT_RENDER_ROOT } else { (Split-Path (Split-Path $PSScriptRoot)) }
+. "$PSScriptRoot\env.ps1"
 $vs='C:\Program Files\Microsoft Visual Studio\2022\Community'
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul 2>nul && set" | ForEach-Object { if($_ -match '^([^=]+)=(.*)$'){ Set-Item "env:$($matches[1])" $matches[2] } }
 $env:TEMP="$root\tmp"; $env:TMP="$root\tmp"; $env:VSLANG='1033'

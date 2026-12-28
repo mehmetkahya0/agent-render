@@ -6,7 +6,7 @@ $app = Split-Path $PSScriptRoot
 $root = Split-Path $app
 $cycles = "$root\cycles\install"
 $dist = "$app\dist"
-. "$root\scripts\env.ps1"
+. "$PSScriptRoot\env.ps1"
 
 # The libraries were built with MSVC 14.44. Older runtimes crash at start (0xC0000142), so the
 # runtime comes from Windows and never from the 14.36 files that Cycles' own install step adds.
@@ -23,12 +23,14 @@ $runtime = '^(msvcp140|vcruntime140|concrt140|vccorlib140|ucrtbase|api-ms-win-)'
 if (-not $SkipBuild) {
     & "$PSScriptRoot\build-bridge.ps1"
     if ($LASTEXITCODE) { throw 'bridge build failed' }
-    cmd /c "cargo build --release --manifest-path `"$app\Cargo.toml`" 2>&1"
+    cmd /c "cargo build --release --locked --manifest-path `"$app\Cargo.toml`" 2>&1"
     if ($LASTEXITCODE) { throw 'cargo build failed' }
 }
 
-# A running daemon keeps its DLLs locked.
-if (Test-Path "$dist\agent-render.exe") { & "$dist\agent-render.exe" stop | Out-Null; Start-Sleep -Milliseconds 700 }
+# Leave other sessions and unsaved scenes alone.
+if (Get-Process agent-render -ErrorAction SilentlyContinue | Where-Object Path -eq "$dist\agent-render.exe") {
+    throw 'Save your dist scene and stop its daemon before updating'
+}
 New-Item -ItemType Directory -Force "$dist\lib", "$dist\data", "$dist\license" | Out-Null
 Get-ChildItem "$cycles\*.dll" |
     Where-Object { $_.Name -notmatch $runtime -and $_.Name -notmatch '(_d_[\d_]+|\dd)\.dll$' } |
@@ -44,6 +46,12 @@ if ($Ocio) {
     $json = @{ ocio_config = (Resolve-Path $Ocio).Path } | ConvertTo-Json
     [IO.File]::WriteAllText("$dist\data\settings.json", $json)
 }
-& "$dist\agent-render.exe" status
-if ($LASTEXITCODE) { throw 'the installed program does not start' }
-& "$dist\agent-render.exe" stop
+$session = $env:AGENT_RENDER_SESSION
+try {
+    $env:AGENT_RENDER_SESSION = "install-$PID"
+    & "$dist\agent-render.exe" status
+    if ($LASTEXITCODE) { throw 'the installed program does not start' }
+} finally {
+    & "$dist\agent-render.exe" stop
+    $env:AGENT_RENDER_SESSION = $session
+}

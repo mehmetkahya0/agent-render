@@ -1,19 +1,27 @@
 """End to end through MCP with the official Python client: mcp_client.py <exe> <out folder>
 Also writes materials.glb (glass, emission, coat, point and spot light) for psnr.py."""
-import asyncio, base64, json, os, pathlib, struct, sys
+import asyncio, base64, json, os, pathlib, struct, subprocess, sys
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-exe, out = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
+exe, out = str(pathlib.Path(sys.argv[1]).resolve()), pathlib.Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
+env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_RENDER_")}
+env.update(AGENT_RENDER_DATA=str(out / "data"), AGENT_RENDER_SESSION="mcp-test")
 
 
 async def main():
-    server = StdioServerParameters(command=exe, args=["mcp"], env=os.environ | {"AGENT_RENDER_DATA": str(out / "data")})
+    server = StdioServerParameters(command=exe, args=["mcp"], env=env)
     async with stdio_client(server) as (r, w), ClientSession(r, w) as s:
         info = await s.initialize()
-        tools = {t.name for t in (await s.list_tools()).tools}
-        assert tools == {"open", "create", "set", "render", "views", "diff", "inspect", "export", "status"}, tools
+        tools = {t.name: t.model_dump(by_alias=True) for t in (await s.list_tools()).tools}
+        assert set(tools) >= {"open", "create", "set", "render", "views", "diff", "inspect", "export",
+                              "status", "doctor", "checkpoint", "restore", "reset", "batch", "boolean",
+                              "copy", "remove"}, tools
+        assert "stop" not in tools and "daemon" not in tools
+        assert tools["reset"]["annotations"]["destructiveHint"] and tools["inspect"]["annotations"]["readOnlyHint"]
+        assert tools["batch"]["inputSchema"]["required"] == ["steps"]
+        assert tools["batch"]["inputSchema"]["properties"]["show"]["type"] == "boolean"
         print("tools:", sorted(tools))
         pictures = 0
 
@@ -22,9 +30,16 @@ async def main():
             result = await s.call_tool(name, args)
             reply = json.loads(result.content[0].text)
             assert reply["ok"] == ok, (name, args, reply)
-            for c in result.content[1:]:
-                data = base64.b64decode(c.data)
-                assert data[:4] == b"\x89PNG"
+            wire = result.model_dump(by_alias=True)
+            assert wire["isError"] == (not ok)
+            assert wire["structuredContent"] == reply
+            expect_image = ok and args.get("show", True) and name in {"batch", "render", "diff", "views"}
+            expect_image = bool(expect_image and reply["result"].get("path"))
+            assert len(result.content) == 1 + expect_image, (name, reply)
+            for c in wire["content"][1:]:
+                data = base64.b64decode(c["data"], validate=True)
+                assert c["mimeType"] == "image/png" and data[:8] == b"\x89PNG\r\n\x1a\n"
+                assert data == pathlib.Path(reply["result"]["path"]).read_bytes()
                 pictures += 1
             return reply
 
@@ -32,6 +47,25 @@ async def main():
             return {w["code"] for w in reply["warnings"]}
 
         assert (await call("render", ok=False))["error"]["code"] == "empty_scene"
+        assert (await call("render", show="false", ok=False))["error"]["code"] == "bad_value"
+        assert (await call("reset", ok=False))["error"]["code"] == "confirmation_required"
+        await call("doctor")
+        await call("checkpoint")
+        tiny = {"command": "render", "args": {"width": 128, "height": 96, "samples": 2}}
+        batch = await call("batch", steps=[
+            {"command": "create", "args": {"kind": "cube", "name": "test", "bevel": 0.05}},
+            {"command": "copy", "args": {"target": "test", "name": "other"}},
+            {"command": "remove", "args": {"target": "other"}}, tiny])
+        assert batch["result"]["count"] == 4
+        await call("batch", steps=[tiny], show=False)
+        failed = await call("batch", steps=[
+            {"command": "remove", "args": {"target": "test"}},
+            {"command": "inspect", "args": {"target": "missing"}}], ok=False)
+        assert failed["error"]["code"] == "batch_failed"
+        await call("inspect", target="test")
+        await call("restore")
+        assert (await call("status"))["result"]["object_count"] == 0
+        print("MCP schemas, errors, checkpoint, batch, previews and rollback: ok")
         await call("create", kind="plane", name="floor", size=[6, 6], color=[0.5, 0.5, 0.5])
         await call("create", kind="cube", name="wall", size=[6, 3, 0.1], position=[0, 1.5, -2], color="#8090c0")
         await call("create", kind="sphere", name="glass", radius=0.5, position=[-1.4, 0.5, 0.3], transmission=1, roughness=0, ior=1.45)
@@ -98,7 +132,13 @@ async def main():
         print("pictures returned:", pictures, " server:", info.server_info.name if hasattr(info, "server_info") else info.serverInfo.name)
 
 
-asyncio.run(main())
-import subprocess
-subprocess.run([exe, "stop"], env=os.environ | {"AGENT_RENDER_DATA": str(out / "data")}, capture_output=True)
+def stop():
+    subprocess.run([exe, "stop"], env=env, capture_output=True, check=True, timeout=90)
+
+
+stop()
+try:
+    asyncio.run(main())
+finally:
+    stop()
 print("ok")

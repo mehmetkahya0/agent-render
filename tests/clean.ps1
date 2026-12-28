@@ -1,18 +1,10 @@
-﻿# Tries the zip as on another computer: unpacked in a folder with spaces and Turkish letters, PATH with the
-# Windows folders only, no other variables of this session, and the development folders renamed meanwhile.
-# Copy this file out of the repository before running it. -Restore only puts the folder names back.
-param([string]$Zip, [string]$Scene, [switch]$Restore)
+﻿# Isolated PATH and Unicode test directory. Never move development folders.
+param([string]$Zip, [string]$Scene)
 $ErrorActionPreference = 'Stop'
-$root = 'D:\agent-render'
-$dev = 'app', 'build', 'cycles', 'tools', 'bench', 'optix-dev-9.0.0', 'cache'
-function Reset-Names {
-    foreach ($d in $dev) {
-        if ((Test-Path "$root\$d.closed") -and -not (Test-Path "$root\$d")) { Rename-Item "$root\$d.closed" $d }
-    }
-}
-if ($Restore) { Reset-Names; return }
-
-$place = "$root\out\Yeni klasör ğüşı $(Get-Date -Format HHmmss)"
+$root = Split-Path (Split-Path $PSScriptRoot)
+$Zip = (Resolve-Path -LiteralPath $Zip).Path
+if ((Get-FileHash $Zip).Hash -ne ((Get-Content "$Zip.sha256") -split ' ')[0]) { throw 'ZIP checksum mismatch' }
+$place = "$root\tmp\Yeni klasör ğüşı $([guid]::NewGuid().ToString('N').Substring(0,8))"
 New-Item -ItemType Directory $place | Out-Null
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $place)
@@ -37,14 +29,18 @@ function Invoke-Clean([string]$arguments) {
     $p = New-Clean $arguments
     $p.StandardInput.Close()
     $text = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+    if ($p.ExitCode -or !(($text | ConvertFrom-Json).ok)) { throw "Failed $arguments $text" }
     if ($text.Length -gt 330) { $text = $text.Substring(0, 330) + '...' }
     '{0} [{1:N2} s, exit {2}] {3}' -f $arguments, $watch.Elapsed.TotalSeconds, $p.ExitCode, $text.Trim()
 }
 
 New-Item -ItemType Directory "$place\temp" | Out-Null
 try {
-    foreach ($d in $dev) { if (Test-Path "$root\$d") { Rename-Item "$root\$d" "$d.closed" } }
-    "closed: $((Get-ChildItem $root -Directory -Filter *.closed).Name -join ', ')"
+    foreach ($line in Get-Content "$program\SHA256SUMS.txt" -Encoding utf8) {
+        $hash, $name = $line -split '  ',2
+        if ((Get-FileHash -LiteralPath (Join-Path $program $name)).Hash -ne $hash) { throw "Bad checksum: $name" }
+    }
+    Invoke-Clean 'doctor'
     Invoke-Clean 'create kind=plane name=zemin size=[6,6] color=#808890'
     Invoke-Clean 'create kind=sphere name=top radius=0.5 position=[0,0.5,0] color=#c03020 roughness=0.2'
     Invoke-Clean 'create kind=camera name=kamera position=[2,1.5,3] look_at=[0,0.4,0] fov=35'
@@ -77,10 +73,10 @@ try {
     $content = ($p.StandardOutput.ReadLine() | ConvertFrom-Json).result.content
     "mcp: $($tools -join ' '); render returned $($content.type -join ' + ')"
     $p.StandardInput.Close(); $null = $p.WaitForExit(5000)
+    if ('image' -notin $content.type -or 'boolean' -notin $tools) { throw 'Missing MCP response' }
+    Invoke-Clean ('batch "@' + $program + '\examples\kamera.json"')
+    Invoke-Clean 'export path=kamera.glb'
 } finally {
     if (Test-Path $exe) { Invoke-Clean 'stop' }
-    Start-Sleep 1
-    Reset-Names
-    "renamed back: $(-not (Get-ChildItem $root -Directory -Filter *.closed))"
 }
 "folder: $place"

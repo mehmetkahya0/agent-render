@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::*;
 
 /// Largest accepted message; face lists can be long.
-const MAX_MESSAGE: usize = 256 << 20;
+pub const MAX_MESSAGE: usize = 256 << 20;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -29,11 +29,11 @@ impl Drop for Handle {
     }
 }
 
-fn user_sid() -> io::Result<String> {
+fn user_sid(process: HANDLE) -> io::Result<String> {
     // SAFETY: buffers are sized by the API and the string is copied before being freed.
     unsafe {
         let mut token = null_mut();
-        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token))?;
+        check(OpenProcessToken(process, TOKEN_QUERY, &mut token))?;
         let token = Handle(token);
         let mut buffer = [0u64; 32];
         let mut len = 0;
@@ -49,13 +49,53 @@ fn user_sid() -> io::Result<String> {
     }
 }
 
+fn my_sid() -> io::Result<String> {
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle.
+    user_sid(unsafe { GetCurrentProcess() })
+}
+
 /// Separate data folders get separate daemons.
 pub fn name(data_dir: &std::path::Path) -> io::Result<String> {
     let mut hash = 0xcbf29ce484222325u64;
-    for b in data_dir.to_string_lossy().to_lowercase().bytes() {
+    for b in data_dir.canonicalize()?.to_string_lossy().to_lowercase().bytes() {
         hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
     }
-    Ok(format!(r"\\.\pipe\agent-render-{}-{hash:016x}", user_sid()?))
+    Ok(format!(r"\\.\pipe\agent-render-{}-{hash:016x}", my_sid()?))
+}
+
+/// The server's ACL restricts clients. Also check the server before sending it a command.
+pub struct ServerProcess(Handle);
+impl ServerProcess {
+    fn check_owner(pipe: HANDLE) -> io::Result<Self> {
+        // SAFETY: the pipe is connected, pid is writable, and the returned process handle is owned.
+        unsafe {
+            let mut pid = 0;
+            check(GetNamedPipeServerProcessId(pipe, &mut pid))?;
+            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+            let process = OpenProcess(access, 0, pid);
+            if process.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let process = Handle(process);
+            if user_sid(process.0)? != my_sid()? {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "daemon belongs to another user",
+                ));
+            }
+            Ok(Self(process))
+        }
+    }
+
+    pub fn wait(self, timeout: Duration) -> io::Result<()> {
+        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        // SAFETY: the process handle remains valid until the wait completes.
+        match unsafe { WaitForSingleObject(self.0.0, ms) } {
+            WAIT_OBJECT_0 => Ok(()),
+            WAIT_TIMEOUT => Err(ErrorKind::TimedOut.into()),
+            _ => Err(Error::last_os_error()),
+        }
+    }
 }
 
 /// One pipe end using overlapped I/O, so that every wait can time out.
@@ -77,7 +117,7 @@ impl Pipe {
 
     /// Fails with AlreadyExists/PermissionDenied when another daemon owns the name.
     pub fn listen(name: &str) -> io::Result<Self> {
-        let sddl = wide(&format!("D:P(A;;GA;;;{})", user_sid()?));
+        let sddl = wide(&format!("D:P(A;;GA;;;{})", my_sid()?));
         // SAFETY: the descriptor lives until CreateNamedPipeW has copied it.
         unsafe {
             let mut descriptor = null_mut();
@@ -109,7 +149,7 @@ impl Pipe {
     }
 
     /// Returns None when no daemon is running. Waits up to `busy` for a busy one.
-    pub fn connect(name: &str, busy: Duration) -> io::Result<Option<Self>> {
+    pub fn connect(name: &str, busy: Duration) -> io::Result<Option<(Self, ServerProcess)>> {
         let start = Instant::now();
         let path = wide(name);
         loop {
@@ -126,13 +166,18 @@ impl Pipe {
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
-                return Self::new(handle).map(Some);
+                let pipe = Self::new(handle)?;
+                let server = ServerProcess::check_owner(pipe.handle.0)?;
+                return Ok(Some((pipe, server)));
             }
             let error = Error::last_os_error();
             match error.raw_os_error().map(|e| e as u32) {
                 Some(ERROR_FILE_NOT_FOUND) => return Ok(None),
-                Some(ERROR_PIPE_BUSY) if start.elapsed() < busy => {
-                    std::thread::sleep(Duration::from_millis(20));
+                Some(ERROR_PIPE_BUSY) => {
+                    let Some(left) = busy.checked_sub(start.elapsed()) else {
+                        return Err(Error::new(ErrorKind::TimedOut, "daemon busy"));
+                    };
+                    std::thread::sleep(left.min(Duration::from_millis(20)));
                 }
                 _ => return Err(error),
             }
@@ -254,11 +299,13 @@ mod tests {
         for size in [0, 10, 3_000_000] {
             let client_name = name.clone();
             let client = std::thread::spawn(move || {
-                let c = Pipe::connect(&client_name, Duration::from_secs(5)).unwrap().unwrap();
+                let (c, _) = Pipe::connect(&client_name, Duration::from_secs(5)).unwrap().unwrap();
                 c.send(&vec![7; size]).unwrap();
                 c.receive(Duration::from_secs(5)).unwrap()
             });
             server.accept(Duration::from_secs(5)).unwrap();
+            let busy = Pipe::connect(&name, Duration::from_millis(5));
+            assert!(matches!(busy, Err(error) if error.kind() == ErrorKind::TimedOut));
             let data = server.receive(Duration::from_secs(5)).unwrap();
             assert_eq!(data.len(), size);
             server.send(b"done").unwrap();

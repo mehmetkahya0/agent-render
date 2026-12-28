@@ -4,7 +4,38 @@ use crate::*;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Stage output in the target directory. Never reuse or truncate an existing
+/// staging file, even when another daemon exports to the same directory.
+fn replace_file(path: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let failed = |e: io::Error| Error::new("write_failed", format!("{}: {e}", path.display()));
+    let dir = path.parent().unwrap_or(Path::new(""));
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    let (partial, mut file) = loop {
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".agent-render-{}-{id}.tmp", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(failed(e)),
+        }
+    };
+    let result = write(&mut file).and_then(|_| file.flush());
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&partial, path)) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(failed(e));
+    }
+    Ok(())
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, |file| file.write_all(bytes))
+}
 
 pub struct Scene<'a> {
     /// Parents come before children. The second value overrides every material of the mesh.
@@ -33,6 +64,7 @@ struct Writer {
     samplers: Vec<Value>,
     textures: Vec<Value>,
     image_ids: HashMap<PathBuf, Option<usize>>,
+    fallback_uv: HashMap<usize, usize>,
     extensions: std::collections::BTreeSet<&'static str>,
     warnings: Vec<Warning>,
 }
@@ -82,6 +114,42 @@ impl Writer {
         json!({"attributes": attributes, "indices": self.accessors.len() - 1})
     }
 
+    /// Some exporters attach a texture even when the source mesh has no UVs.
+    /// glTF readers require the referenced attributes, including layer 0 when
+    /// layer 1 exists. A constant UV samples (0,0) as in the original scene.
+    fn fill_uv(&mut self, value: &mut Value, p: &Primitive, material: Option<&Material>) {
+        let last_layer = material.into_iter().flat_map(Material::textures).map(|t| t.uv as usize)
+            .chain(p.uv[1].is_some().then_some(1)).max();
+        let Some(last) = last_layer else { return };
+        let mut mask = 0u8;
+        for (i, layer) in p.uv.iter().enumerate().take(last + 1) {
+            if layer.is_some() {
+                continue;
+            }
+            let count = p.positions.len();
+            let accessor = match self.fallback_uv.get(&count) {
+                Some(&id) => id,
+                None => {
+                    // glTF's V axis is inverted. A normalized u16 pair stores
+                    // (0,1) in four bytes and keeps each vertex aligned.
+                    let bytes = std::iter::repeat_n([0, 0, 255, 255], count).flatten();
+                    let view = self.view(bytes, Some(34962));
+                    let id = self.accessors.len();
+                    self.accessors.push(json!({"bufferView": view, "componentType": 5123,
+                        "normalized": true, "count": count, "type": "VEC2"}));
+                    self.fallback_uv.insert(count, id);
+                    id
+                }
+            };
+            value["attributes"][format!("TEXCOORD_{i}")] = json!(accessor);
+            mask |= 1 << i;
+        }
+        if mask != 0 {
+            value["extras"]["agent_render"]["fallback_uv"] = json!(mask);
+            self.warn("missing_uv", "missing UV layers were filled with constant coordinates for glTF compatibility");
+        }
+    }
+
     fn texture(&mut self, t: &Option<Texture>) -> Option<Value> {
         let t = t.as_ref()?;
         if !self.image_ids.contains_key(&t.path) {
@@ -93,9 +161,14 @@ impl Writer {
                 }
                 Ok(bytes) => {
                     let mime = match bytes.as_slice() {
-                        [0x89, b'P', ..] => "image/png",
+                        [0x89, b'P', b'N', b'G', ..] => "image/png",
                         [0xFF, 0xD8, ..] => "image/jpeg",
-                        _ => "image/webp",
+                        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+                        _ => {
+                            self.warn("unsupported_image", format!("{} is not PNG, JPEG or WebP. Texture skipped.", t.path.display()));
+                            self.image_ids.insert(t.path.clone(), None);
+                            return None;
+                        }
                     };
                     let view = self.view(bytes, None);
                     self.images.push(json!({"bufferView": view, "mimeType": mime}));
@@ -140,7 +213,13 @@ impl Writer {
     }
 
     fn material(&mut self, m: &Material) -> Value {
-        let mut pbr = json!({"baseColorFactor": numbers(&m.base), "metallicFactor": number(m.metallic),
+        let mut extra = Map::new();
+        if m.base.iter().any(|&v| v > 1.0) || m.specular > 1.0 {
+            self.warn("material_in_extras", "base colour and specular values above 1 are clamped in other programs");
+            extra.insert("base".into(), numbers(&m.base));
+            extra.insert("specular".into(), number(m.specular));
+        }
+        let mut pbr = json!({"baseColorFactor": numbers(&m.base.map(|v| v.min(1.0))), "metallicFactor": number(m.metallic),
             "roughnessFactor": number(m.roughness)});
         let mut ext = Map::new();
         put(&mut pbr, "baseColorTexture", self.texture(&m.base_tex));
@@ -166,7 +245,11 @@ impl Writer {
         }
         // Emission factors above 1 are not allowed; the strength takes the rest.
         let peak = m.emission.iter().fold(1.0f32, |a, b| a.max(*b));
-        if m.emission_strength * peak != 1.0 && m.emission != [0.0; 3] {
+        if peak > 1.0 {
+            extra.insert("emission".into(), numbers(&m.emission));
+            extra.insert("emission_strength".into(), number(m.emission_strength));
+        }
+        if peak > 1.0 || m.emission_strength != 1.0 {
             out["emissiveFactor"] = numbers(&m.emission.map(|v| v / peak));
             let strength = number(m.emission_strength * peak);
             ext.insert("KHR_materials_emissive_strength".into(), json!({"emissiveStrength": strength}));
@@ -179,7 +262,8 @@ impl Writer {
             put(&mut t, "transmissionTexture", self.texture(&m.transmission_tex));
             ext.insert("KHR_materials_transmission".into(), t);
         }
-        if m.coat != 0.0 || m.coat_tex.is_some() {
+        if m.coat != 0.0 || m.coat_roughness != 0.0 || m.coat_tex.is_some()
+            || m.coat_roughness_tex.is_some() || m.coat_normal_tex.is_some() {
             let mut c = json!({"clearcoatFactor": number(m.coat),
                 "clearcoatRoughnessFactor": number(m.coat_roughness)});
             put(&mut c, "clearcoatTexture", self.texture(&m.coat_tex));
@@ -190,7 +274,7 @@ impl Writer {
         }
         let textured = m.specular_tex.is_some() || m.specular_tint_tex.is_some();
         if m.specular != 1.0 || m.specular_tint != [1.0; 3] || textured {
-            let mut s = json!({"specularFactor": number(m.specular),
+            let mut s = json!({"specularFactor": number(m.specular.min(1.0)),
                 "specularColorFactor": numbers(&m.specular_tint)});
             put(&mut s, "specularTexture", self.texture(&m.specular_tex));
             put(&mut s, "specularColorTexture", self.texture(&m.specular_tint_tex));
@@ -209,6 +293,9 @@ impl Writer {
         }
         if !ext.is_empty() {
             out["extensions"] = ext.into();
+        }
+        if !extra.is_empty() {
+            out["extras"] = json!({"agent_render": extra});
         }
         out
     }
@@ -268,7 +355,9 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
                     .zip(used)
                     .map(|(v, p)| {
                         let mut v = v.clone();
-                        put(&mut v, "material", material.or(p.material).map(|m| json!(m)));
+                        let assigned = material.or(p.material);
+                        put(&mut v, "material", assigned.map(|m| json!(m)));
+                        w.fill_uv(&mut v, p, assigned.map(|m| scene.materials[m]));
                         v
                     })
                     .collect();
@@ -281,6 +370,10 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
             extra.insert("light".into(), json!({"radius": number(l.radius), "sun_angle": number(l.sun_angle)}));
             // Factors above 1 are not allowed in the colour.
             let peak = l.color.iter().fold(1.0f32, |a, b| a.max(*b));
+            if peak > 1.0 {
+                extra["light"]["color"] = numbers(&l.color);
+                extra["light"]["power"] = number(l.power);
+            }
             let lumens = l.power * peak * gltf::LUMENS_PER_WATT;
             let (kind, intensity) = match l.kind {
                 LightKind::Sun => ("directional", lumens),
@@ -297,8 +390,11 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
                 let mut v = json!({"type": kind, "name": node.name, "intensity": number(intensity),
                     "color": numbers(&l.color.map(|c| c / peak))});
                 if l.kind == LightKind::Spot {
-                    let outer = (l.spot_angle / 2.0).min(PI / 2.0);
-                    v["spot"] = json!({"outerConeAngle": outer, "innerConeAngle": outer * (1.0 - l.spot_blend)});
+                    // glTF requires inner < outer <= pi/2, even for a hard edge.
+                    let outer = (f64::from(l.spot_angle) * 0.5).min(std::f64::consts::FRAC_PI_2);
+                    let inner = outer * (1.0 - f64::from(l.spot_blend).max(1e-6));
+                    v["spot"] = json!({"outerConeAngle": outer, "innerConeAngle": inner});
+                    extra["light"]["spot_blend"] = number(l.spot_blend);
                 }
                 lights.push(v);
                 out["extensions"] = json!({"KHR_lights_punctual": {"light": lights.len() - 1}});
@@ -313,7 +409,7 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
                     "znear": number(c.znear), "zfar": number(c.zfar)}}),
             });
             out["camera"] = json!(cameras.len() - 1);
-            if c.aperture_radius > 0.0 {
+            if c.aperture_radius > 0.0 || c.focus_distance != Camera::default().focus_distance {
                 w.warn("depth_of_field_in_extras", "glTF has no depth of field; only agent-render reads it back");
                 extra.insert("camera".into(), json!({"aperture_radius": number(c.aperture_radius),
                     "focus_distance": number(c.focus_distance)}));
@@ -361,6 +457,9 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
         root["buffers"] = json!([{"byteLength": w.bin.len()}]);
     }
     let extensions: Vec<Value> = w.extensions.iter().map(|e| json!(e)).collect();
+    if w.extensions.contains("EXT_texture_webp") {
+        root["extensionsRequired"] = json!(["EXT_texture_webp"]);
+    }
     // Empty arrays are not valid glTF.
     for (key, list) in [
         ("nodes", nodes),
@@ -386,25 +485,21 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
     let total = 12 + 8 + text.len() + if w.bin.is_empty() { 0 } else { 8 + w.bin.len() };
     let total = u32::try_from(total)
         .map_err(|_| Error::new("scene_too_large", "a GLB file cannot be larger than 4 GB"))?;
-    let mut data = Vec::with_capacity(total as usize);
-    data.extend(b"glTF");
-    data.extend(2u32.to_le_bytes());
-    data.extend(total.to_le_bytes());
-    data.extend((text.len() as u32).to_le_bytes());
-    data.extend(b"JSON");
-    data.extend(text);
-    if !w.bin.is_empty() {
-        data.extend((w.bin.len() as u32).to_le_bytes());
-        data.extend(b"BIN\0");
-        data.extend(w.bin);
-    }
-    // An existing file is only replaced by a complete one.
-    let partial = path.with_extension("glb.partial");
-    path.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&partial, data))
-        .and_then(|_| std::fs::rename(&partial, path))
-        .map_err(|e| Error::new("write_failed", format!("{}: {e}", path.display())))?;
+    // Stream both chunks to avoid a second full copy of the binary payload.
+    replace_file(path, |file| {
+        file.write_all(b"glTF")?;
+        file.write_all(&2u32.to_le_bytes())?;
+        file.write_all(&total.to_le_bytes())?;
+        file.write_all(&(text.len() as u32).to_le_bytes())?;
+        file.write_all(b"JSON")?;
+        file.write_all(&text)?;
+        if !w.bin.is_empty() {
+            file.write_all(&(w.bin.len() as u32).to_le_bytes())?;
+            file.write_all(b"BIN\0")?;
+            file.write_all(&w.bin)?;
+        }
+        Ok(())
+    })?;
     Ok(w.warnings)
 }
 
@@ -412,6 +507,85 @@ pub fn write(path: &Path, scene: &Scene) -> Result<Vec<Warning>> {
 mod tests {
     use super::*;
     use glam::{Quat, Vec3};
+
+    #[test]
+    fn failed_output_does_not_truncate_destination_or_other_files() {
+        let dir = std::env::temp_dir().join(format!("agent-render-atomic-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("model.glb");
+        let old = dir.join("model.glb.partial");
+        std::fs::write(&old, "unrelated").unwrap();
+        write_atomic(&path, b"original").unwrap();
+        let result = replace_file(&path, |f| {
+            f.write_all(b"unfinished")?;
+            Err(io::Error::other("simulated write failure"))
+        });
+        assert_eq!(result.unwrap_err().code, "write_failed");
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        write_atomic(&path, b"new file").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new file");
+        assert_eq!(std::fs::read(&old).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn high_range_controls_survive_roundtrip_without_invalid_gltf_factors() {
+        let dir = std::env::temp_dir().join(format!("agent-render-hdr-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("model.glb");
+        let m = Material {
+            name: "HDR".into(),
+            base: [2.0, 0.5, 0.25, 1.0],
+            specular: 1.5,
+            emission: [4.0, 2.0, 1.0],
+            emission_strength: 0.25,
+            coat_roughness: 0.7,
+            ..Default::default()
+        };
+        let mut writer = Writer::default();
+        let encoded = writer.material(&m);
+        assert_eq!(encoded["pbrMetallicRoughness"]["baseColorFactor"][0], 1.0);
+        assert_eq!(encoded["extensions"]["KHR_materials_specular"]["specularFactor"], 1.0);
+        assert_eq!(encoded["emissiveFactor"], json!([1.0, 0.5, 0.25]));
+        let light = Light { color: [4.0, 0.5, 0.25], ..Default::default() };
+        let node = Node {name: "Light".into(), light: Some(light), ..Default::default()};
+        let s = Scene { nodes: vec![(&node, None)], meshes: vec![], materials: vec![&m],
+            active_camera: None, environment: None };
+        let warnings = write(&path, &s).unwrap();
+        assert_eq!(warnings[0].code, "material_in_extras");
+        let loaded = gltf::load(&path, &dir).unwrap();
+        assert_eq!(loaded.materials[0], m);
+        let l = loaded.nodes[0].light.as_ref().unwrap();
+        assert_eq!((l.color, l.power), ([4.0, 0.5, 0.25], 100.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_texture_coordinates_get_valid_placeholders() {
+        let mut writer = Writer::default();
+        let mut p = shapes::cube([1.0; 3]);
+        p.uv = [None, None];
+        let m = Material {
+            base_tex: Some(Texture {
+                path: "unused.png".into(),
+                uv: 1,
+                srgb: true,
+                nearest: false,
+                wrap: [Wrap::Repeat; 2],
+                transform: None,
+            }),
+            ..Default::default()
+        };
+        let mut v = writer.primitive(&p);
+        writer.fill_uv(&mut v, &p, Some(&m));
+        let i = v["attributes"]["TEXCOORD_1"].as_u64().unwrap() as usize;
+        assert_eq!(v["attributes"]["TEXCOORD_0"], i);
+        assert_eq!(writer.accessors[i]["count"], p.positions.len());
+        assert_eq!(writer.accessors[i]["type"], "VEC2");
+        assert_eq!(v["extras"]["agent_render"]["fallback_uv"], 3);
+        assert_eq!(writer.warnings[0].code, "missing_uv");
+    }
 
     #[test]
     fn what_is_written_reads_back_the_same() {

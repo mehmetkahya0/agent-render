@@ -1,4 +1,4 @@
-# agent-render (geçici ad)
+# agent-render 1.0.0
 
 Yapay zekâ agent'larının kısa komutlarla 3B sahne kurup Cycles ile render aldığı Windows programı. Arayüzü yoktur.
 Her komut tek satır JSON yanıt verir. Sahne arka plandaki bir süreçte açık kalır; bu yüzden ilk render'dan sonraki
@@ -7,10 +7,10 @@ değişiklikler hızlıdır.
 ## Gerekenler
 
 - Windows 10 veya 11, 64 bit
-- NVIDIA RTX ekran kartı ve güncel sürücü (OptiX 9 için 570 veya üstü)
+- Önerilen donanım NVIDIA RTX ve güncel sürücü (OptiX 9 için 570 veya üstü)
 
 Blender, CUDA, Rust veya Visual C++ kurmak gerekmez. Klasörü yazma izni olan bir yere açın; kurulum yoktur.
-Yalnız RTX 4050 Laptop ile denendi. RTX 20, 30 ve 50 serisi için gereken dosyalar pakettedir ama denenmedi.
+RTX 4050 Laptop ve i7-12650H işlemcide denendi. RTX 20, 30 ve 50 serisi için gereken dosyalar pakettedir ama denenmedi.
 
 ## İlk render
 
@@ -52,8 +52,28 @@ Bütün alanlar için: `.\agent-render.exe help`
   yazar; başka programlar bunları görmez.
 - `stop` veya 10 dakika boşta kalma sahneyi bellekten siler. Saklamak için önce `export` kullanın.
 
-Modelleme işlemleri (kesme, birleştirme, kenar yuvarlatma) yoktur. Hazır şekiller, `kind=mesh` ile verilen köşe ve
-yüzler ve dışarıdan açılan modeller kullanılır.
+## 1.0 ile modelleme ve sahne yönetimi
+
+Paketi açtığınız klasörde PowerShell ile şu örneği çalıştırabilirsiniz. Ayrı bir oturumda 334 adımlık fotoğraf makinesi modelini oluşturur. Örnek, o oturumdaki sahneyi sıfırlar ve aynı adlı çıktıları yeniler.
+
+```powershell
+$env:AGENT_RENDER_SESSION = 'kamera-demo'
+.\agent-render.exe doctor
+.\agent-render.exe batch '@examples\kamera.json'
+.\agent-render.exe export path=kamera.glb
+.\agent-render.exe stop
+Remove-Item Env:AGENT_RENDER_SESSION
+```
+
+![Örnek render](examples/onizleme.png)
+
+- [Modelleme](docs/modeling.md) ile katı cisimleri kesin, birleştirin veya kesişimlerini alın. Kutu ve silindir oluştururken bevel ile kenarları yuvarlayın. Grup için `create kind=group`, alt öğeler için `parent`, çoğaltmak ve silmek için `copy` ve `remove` kullanın.
+- [Blender aktarımı](docs/aktarim.md) için isteğe bağlı eklenti paketin blender klasöründe. Prosedürel malzemelerin tamamı glTF ile taşınamaz.
+- [İstemci kılavuzu](docs/istemci.md) oturumları, komutları ve hataları açıklar. `schema` JSON şemalarını verir.
+- `checkpoint` tek bir geri dönüş noktası tutar. `restore` bu noktaya döner. `reset confirm=true` sahneyi boşaltır. Bu iki işlem render geçmişini temizler. Süreç kapanınca kontrol noktası da silinir. Kalıcı kayıt için GLB kullanın.
+- `batch` içindeki steps dizisi 1–512 adım alır. Hata halinde sahne geri yüklenir, daha önce yazılan dosyalar kalır. Büyük sahnelerde ek bellek kullanımını önlemek için rollback=false ile önceki adımları koruyabilirsiniz. compact=true yalnız son adımın sonucunu döndürür.
+- `render transparent=true` saydam arka planlı PNG üretir. `diff` içindeki psnr_rgb_db ham RGB karşılaştırmasıdır. RGB birebir aynıysa değer null olur.
+- `doctor` seçilen cihazı gösterir. Otomatik sıra OptiX, CUDA, CPU şeklindedir. Cihaz başlatılamazsa sahneyi kaydedip stop çalıştırın ve PowerShell'de `$env:AGENT_RENDER_DEVICE='cpu'` ayarlayın. Diğer seçenekler auto, optix ve cuda.
 
 ## MCP olarak kullanma
 

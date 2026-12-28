@@ -10,3 +10,4 @@ serde_json.workspace = true
 glam.workspace = true
 sha2.workspace = true
 base64.workspace = true
+manifold-rust = "0.19.10"

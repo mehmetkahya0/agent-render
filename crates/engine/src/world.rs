@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
+mod modeling;
+
 const DEFAULT_ENVIRONMENT: ([f32; 3], f32) = ([0.05; 3], 1.0);
 const STUDIO_ENVIRONMENT: ([f32; 3], f32) = ([0.3; 3], 1.0);
 
@@ -36,7 +38,9 @@ pub struct World {
     items: Vec<Item>,
     names: HashMap<String, usize>,
     materials: Vec<MaterialSlot>,
+    fallback_material: Option<usize>,
     meshes: Vec<MeshSlot>,
+    free_meshes: Vec<usize>,
     uploaded: HashMap<MeshKey, (i32, u32)>,
     camera: Option<usize>,
     environment: Option<([f32; 3], f32)>,
@@ -44,8 +48,8 @@ pub struct World {
     /// Engine ids of the studio lights and the bounds they were placed for.
     studio: Vec<i32>,
     studio_bounds: Option<(Vec3, Vec3)>,
-    /// Images the opened file refers to but that could not be loaded.
-    lost_textures: usize,
+    /// Retain import warnings across checkpoints, including missing images.
+    source_warnings: Vec<Warning>,
 }
 
 /// A camera and where it stands.
@@ -205,6 +209,9 @@ fn edit_light(a: &mut Args, l: &mut Light) -> Result<()> {
         }
         LightKind::Area => {
             if let Some(v) = a.floats::<2>("size")? {
+                if v.iter().any(|x| *x <= 0.0) {
+                    return Err(Error::new("bad_value", "area light size must be positive"));
+                }
                 l.size = v;
             }
         }
@@ -245,7 +252,7 @@ impl World {
         for prims in doc.meshes {
             self.add_mesh(prims);
         }
-        self.lost_textures = doc.warnings.iter().filter(|w| w.code == "missing_texture").count();
+        self.source_warnings = doc.warnings;
         self.environment = doc.environment;
         for node in doc.nodes {
             let id = self.add_node(node, None);
@@ -260,18 +267,19 @@ impl World {
 
     /// Textured surfaces that have no texture coordinates.
     pub fn missing_uv(&self) -> Option<Warning> {
-        let mut names = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
         let mut count = 0;
-        for p in self.meshes.iter().flat_map(|m| &m.prims) {
-            let Some(m) = p.material.map(|m| &self.materials[m].data) else { continue };
-            if m.textures().any(|t| p.uv[t.uv as usize].is_none()) {
+        // MeshKey includes overrides from create, set and copy. Instances
+        // sharing both geometry and material only count once.
+        for &(mesh, prim, material) in self.uploaded.keys() {
+            let p = &self.meshes[mesh].prims[prim];
+            let m = &self.materials[material].data;
+            if m.textures().any(|t| p.uv.get(t.uv as usize).is_none_or(Option::is_none)) {
                 count += 1;
-                if !names.contains(&m.name.as_str()) {
-                    names.push(&m.name);
-                }
+                names.insert(m.name.as_str());
             }
         }
-        names.truncate(5);
+        let names: Vec<_> = names.into_iter().take(5).collect();
         (count > 0).then(|| {
             let message = format!(
                 "{count} surfaces have a texture but no UV coordinates and show one flat colour; materials: {}",
@@ -301,8 +309,14 @@ impl World {
             .iter()
             .filter_map(Primitive::bounds)
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)));
-        self.meshes.push(MeshSlot { prims, bounds });
-        self.meshes.len() - 1
+        let slot = MeshSlot { prims, bounds };
+        if let Some(index) = self.free_meshes.pop() {
+            self.meshes[index] = slot;
+            index
+        } else {
+            self.meshes.push(slot);
+            self.meshes.len() - 1
+        }
     }
 
     fn add_node(&mut self, mut node: Node, material: Option<usize>) -> usize {
@@ -313,24 +327,30 @@ impl World {
         id
     }
 
+    fn lineage(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(Some(id), |&i| self.items[i].node.parent)
+    }
+
     fn world_matrix(&self, id: usize) -> Mat4 {
-        let node = &self.items[id].node;
-        node.parent.map_or(Mat4::IDENTITY, |p| self.world_matrix(p)) * node.local.matrix()
+        self.lineage(id).fold(Mat4::IDENTITY, |m, i| self.items[i].node.local.matrix() * m)
     }
 
     fn is_visible(&self, id: usize) -> bool {
-        !self.items[id].node.hidden && self.items[id].node.parent.is_none_or(|p| self.is_visible(p))
+        self.lineage(id).all(|i| !self.items[i].node.hidden)
     }
 
     /// The material used when a primitive has none.
     fn default_material(&mut self, cycles: &Cycles) -> Result<usize> {
-        match self.materials.iter().position(|m| m.data.name == "default") {
-            Some(i) => Ok(i),
-            None => self.add_material(
-                Material { name: "default".into(), ..Default::default() },
-                cycles,
-            ),
+        // An imported or user-created material named "default" is unrelated.
+        if let Some(index) = self.fallback_material {
+            return Ok(index);
         }
+        let index = self.add_material(
+            Material { name: "default".into(), ..Default::default() },
+            cycles,
+        )?;
+        self.fallback_material = Some(index);
+        Ok(index)
     }
 
     /// Brings the engine in line with one node.
@@ -350,7 +370,11 @@ impl World {
             let chosen = self.items[id].material.or(self.meshes[mesh].prims[prim].material);
             let material = match chosen {
                 Some(m) => m,
-                None => self.default_material(cycles)?,
+                None => {
+                    let m = self.default_material(cycles)?;
+                    self.meshes[mesh].prims[prim].material = Some(m);
+                    m
+                }
             };
             let key = (mesh, prim, material);
             let old = self.items[id].parts.get(part).copied();
@@ -376,6 +400,12 @@ impl World {
                 None => self.items[id].parts.push((key, object)),
             }
             part += 1;
+        }
+        // A boolean can produce fewer material groups than the old mesh.
+        while self.items[id].parts.len() > part {
+            let (key, object) = self.items[id].parts.pop().unwrap();
+            cycles.object_remove(object)?;
+            self.release(key, cycles)?;
         }
         Ok(())
     }
@@ -433,10 +463,13 @@ impl World {
         Ok(position.is_some() || rotation.is_some() || scale.is_some() || look_at.is_some())
     }
 
-    pub fn create(&mut self, mut a: Args, cycles: &Cycles, warnings: &mut Vec<Warning>) -> Result<Value> {
+    pub fn create(&mut self, mut a: Args, cwd: &Path, cycles: &Cycles, warnings: &mut Vec<Warning>) -> Result<Value> {
         let kind = a.required("kind")?;
         let name = a.string("name")?.unwrap_or_else(|| kind.clone());
         let parent = a.string("parent")?.map(|p| self.find(&p)).transpose()?;
+        if parent.is_some_and(|p| self.lineage(p).count() > 256) {
+            return Err(Error::new("bad_value", "node hierarchy exceeds 256 parents"));
+        }
         let mut node = Node { name, parent, ..Default::default() };
         self.edit_transform(&mut a, parent, &mut node.local)?;
         let size = |a: &mut Args, key, default| {
@@ -461,7 +494,7 @@ impl World {
             edit_camera(&mut a, &mut c)?;
             node.camera = Some(c);
         }
-        if light.is_some() || kind == "camera" {
+        if light.is_some() || kind == "camera" || kind == "group" {
             a.finish()?;
             let camera = node.camera.is_some();
             let id = self.add_node(node, None);
@@ -472,13 +505,22 @@ impl World {
             return Ok(self.describe(id));
         }
 
+        let bevel = |a: &mut Args| -> Result<(f32, u32)> {
+            let radius = a.number("bevel", 0.0, 1e6)?.unwrap_or(0.0);
+            let count = a.integer("bevel_segments", 1, 32)?;
+            if radius == 0.0 && count.is_some() {
+                return Err(Error::new("bad_value", "bevel_segments requires a positive bevel"));
+            }
+            Ok((radius, count.unwrap_or(4) as u32))
+        };
         let prim = match kind.as_str() {
             "cube" => {
                 let s = a.scale("size")?.unwrap_or(Vec3::ONE);
                 if s.min_element() <= 0.0 {
                     return Err(Error::new("bad_value", "size must be positive"));
                 }
-                shapes::cube(s.into())
+                let (radius, count) = bevel(&mut a)?;
+                shapes::beveled_cube(s.into(), radius, count)?
             }
             "plane" => {
                 let s = a.floats::<2>("size")?.unwrap_or([2.0, 2.0]);
@@ -490,7 +532,8 @@ impl World {
             "sphere" => shapes::sphere(size(&mut a, "radius", 0.5)?),
             "cylinder" => {
                 let r = size(&mut a, "radius", 0.5)?;
-                shapes::cylinder(r, r, size(&mut a, "height", 1.0)?)
+                let (radius, count) = bevel(&mut a)?;
+                shapes::beveled_cylinder(r, size(&mut a, "height", 1.0)?, radius, count)?
             }
             "cone" => {
                 let r = size(&mut a, "radius", 0.5)?;
@@ -517,13 +560,13 @@ impl World {
                     "bad_value",
                     format!(
                         "unknown kind {kind}; use cube, sphere, cylinder, cone, plane, torus, mesh, \
-                         camera, point_light, spot_light, sun or area_light"
+                         group, camera, point_light, spot_light, sun or area_light"
                     ),
                 ));
             }
         };
         let existing = a.string("material")?.map(|m| self.find_material(&m)).transpose()?;
-        let edit = MaterialEdit::parse(&mut a, Path::new(""))?;
+        let edit = MaterialEdit::parse(&mut a, cwd)?;
         a.finish()?;
         if existing.is_some() && !edit.is_empty() {
             return Err(Error::new(
@@ -542,6 +585,9 @@ impl World {
         node.mesh = Some(self.add_mesh(vec![prim]));
         let id = self.add_node(node, Some(material));
         self.upload(id, cycles)?;
+        if self.materials[material].data.textures().next().is_some() {
+            warnings.extend(self.missing_uv());
+        }
         Ok(self.describe(id))
     }
 
@@ -554,6 +600,9 @@ impl World {
             let edit = MaterialEdit::parse(&mut a, cwd)?;
             a.finish()?;
             self.change_material(id, &edit, cycles, warnings)?;
+            if edit.base_texture.is_some() {
+                warnings.extend(self.missing_uv());
+            }
             return Ok(json!({"material": name}));
         };
         if target == "environment" && !self.names.contains_key("environment") {
@@ -591,6 +640,16 @@ impl World {
         }
         a.finish()?;
 
+        // A rejected material edit (e.g. a multi-material mesh) must not
+        // silently apply a transform before returning its error.
+        let old_material = self.items[id].material;
+        self.items[id].material = assign.or(old_material);
+        if !edit.is_empty()
+            && let Err(e) = self.change_object_material(id, &edit, cycles, warnings)
+        {
+            self.items[id].material = old_material;
+            return Err(e);
+        }
         self.items[id].node = node;
         if active == Some(true) {
             self.camera = Some(id);
@@ -598,16 +657,13 @@ impl World {
         if let Some(v) = visible {
             self.items[id].node.hidden = !v;
         }
-        if assign.is_some() {
-            self.items[id].material = assign;
-        }
-        if !edit.is_empty() {
-            self.change_object_material(id, &edit, cycles, warnings)?;
-        }
         if moved || visible.is_some() {
             self.upload_tree(id, cycles)?;
         } else {
             self.upload(id, cycles)?;
+        }
+        if assign.is_some() || edit.base_texture.is_some() {
+            warnings.extend(self.missing_uv());
         }
         Ok(self.describe(id))
     }
@@ -671,7 +727,7 @@ impl World {
                     None => self.meshes[mesh].prims.iter().any(|p| p.material == Some(current)),
                 })
         });
-        if !shared && self.materials[current].data.name != "default" {
+        if !shared && Some(current) != self.fallback_material {
             return self.change_material(current, edit, cycles, warnings);
         }
         let mut copy = self.materials[current].data.clone();
@@ -749,7 +805,7 @@ impl World {
     }
 
     fn is_below(&self, id: usize, root: usize) -> bool {
-        id == root || self.items[id].node.parent.is_some_and(|p| self.is_below(p, root))
+        self.lineage(id).any(|i| i == root)
     }
 
     fn bounds_below(&self, root: usize) -> Option<(Vec3, Vec3)> {
@@ -811,7 +867,8 @@ impl World {
     /// Sends the lights, with a studio if the scene has none. Returns whether it has.
     pub fn prepare_lighting(&mut self, cycles: &Cycles) -> Result<bool> {
         let bounds = self.bounds().unwrap_or((Vec3::NEG_ONE, Vec3::ONE));
-        let lit = self.environment.is_some() || self.items.iter().any(|i| i.node.light.is_some());
+        let lit = self.environment.is_some() || self.items.iter().enumerate()
+            .any(|(id, item)| item.node.light.is_some() && self.is_visible(id));
         if lit {
             for id in std::mem::take(&mut self.studio) {
                 cycles.light_remove(id)?;
@@ -862,7 +919,7 @@ impl World {
             .collect();
         lost.sort();
         lost.dedup();
-        let lost = lost.len() + self.lost_textures;
+        let lost = lost.len() + self.source_warnings.iter().filter(|w| w.code == "missing_texture").count();
         if lost > 0 {
             warnings.push(Warning::new("missing_texture", format!("{lost} texture files are missing")));
         }
@@ -1013,6 +1070,36 @@ impl World {
             "used_by_count": users.len(),
             "used_by": &users[..users.len().min(50)],
         })
+    }
+
+    /// Snapshot for undo. A mesh may be instanced with distinct material
+    /// overrides, whereas Document stores material indices per primitive.
+    pub fn document(&self) -> Document {
+        let mut doc = Document {
+            materials: self.materials.iter().map(|m| m.data.clone()).collect(),
+            active_camera: self.camera,
+            environment: self.environment,
+            warnings: self.source_warnings.clone(),
+            ..Default::default()
+        };
+        let mut variants = HashMap::new();
+        for item in &self.items {
+            let mut node = item.node.clone();
+            node.mesh = node.mesh.map(|mesh| {
+                *variants.entry((mesh, item.material)).or_insert_with(|| {
+                    let mut prims = self.meshes[mesh].prims.clone();
+                    if item.material.is_some() {
+                        for p in &mut prims {
+                            p.material = item.material;
+                        }
+                    }
+                    doc.meshes.push(prims);
+                    doc.meshes.len() - 1
+                })
+            });
+            doc.nodes.push(node);
+        }
+        doc
     }
 
     pub fn export(&self, path: &Path) -> Result<Vec<Warning>> {

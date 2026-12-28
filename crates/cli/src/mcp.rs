@@ -5,16 +5,20 @@ use rmcp::model::*;
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
+use std::io::Read;
 use std::sync::Arc;
 
 const INSTRUCTIONS: &str = "Build and render 3D scenes. Metres, degrees, Y up; cameras and lights face -Z. \
 The scene stays in memory between calls. Typical use: create or open, set, render, look at the picture, \
-repeat. inspect shows exact sizes and positions, views shows four sides, diff shows what changed.";
+repeat. inspect shows exact sizes and positions, views shows four sides, diff shows what changed. \
+Use batch with steps [{\"command\":\"create\",\"args\":{\"kind\":\"cube\"}},{\"command\":\"render\",\"args\":{}}] \
+for a sequence. Save work with checkpoint or export before changing scenes. Relative paths use the server's working directory.";
 
 struct Server;
 
 /// Tools whose result is a picture also return it, unless `show` is false.
-const PICTURES: [&str; 3] = ["render", "views", "diff"];
+const PICTURES: [&str; 4] = ["render", "views", "diff", "batch"];
+const MAX_PREVIEW: u64 = 4 << 20;
 
 fn tools() -> Vec<Tool> {
     COMMANDS
@@ -23,31 +27,77 @@ fn tools() -> Vec<Tool> {
             let mut schema = c.schema();
             if PICTURES.contains(&c.name) {
                 schema["properties"]["show"] =
-                    json!({"type": "boolean", "description": "return the picture too, default true"});
+                    json!({"type": "boolean", "default": true,
+                        "description": "Include the PNG (up to 4 MiB) from the last step, when available."});
             }
-            let notes =
-                ToolAnnotations::new().read_only(c.reads_only).destructive(false).open_world(false);
+            // Opening a scene discards unsaved work. Output files may also be overwritten.
+            let destructive = !c.reads_only && !matches!(c.name, "create" | "copy");
+            let notes = ToolAnnotations::new().read_only(c.reads_only)
+                .destructive(destructive).open_world(false);
             Tool::new(c.name, c.about, Arc::new(schema)).with_annotations(notes)
         })
         .collect()
 }
 
-fn call(name: &str, arguments: Option<JsonObject>) -> CallToolResult {
-    let mut arguments = arguments.unwrap_or_default();
-    let picture = PICTURES.contains(&name);
-    let show = !picture || arguments.remove("show").is_none_or(|v| v != Value::Bool(false));
-    let reply = crate::request(name, arguments.into()).unwrap_or_else(|e| e);
-    let mut content = vec![ContentBlock::text(reply.to_string())];
-    if reply["ok"] != true {
-        return CallToolResult::error(content);
+fn read_preview(path: &str) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    png_preview(file)
+}
+
+fn png_preview(reader: impl Read) -> Result<Vec<u8>, String> {
+    let mut data = Vec::new();
+    reader.take(MAX_PREVIEW + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_PREVIEW {
+        return Err("PNG exceeds 4 MiB. Use the saved file or request a smaller render.".into());
     }
-    if picture && show
-        && let Some(data) = reply["result"]["path"].as_str().and_then(|p| std::fs::read(p).ok())
-    {
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("output is not a PNG".into());
+    }
+    Ok(data)
+}
+
+fn result(reply: Value, picture: Option<Vec<u8>>) -> CallToolResult {
+    let mut content = vec![ContentBlock::text(reply.to_string())];
+    if let Some(data) = picture {
         let data = base64::engine::general_purpose::STANDARD.encode(data);
         content.push(ContentBlock::image(data, "image/png"));
     }
-    CallToolResult::success(content)
+    let mut result = if reply["ok"] == true {
+        CallToolResult::success(content)
+    } else {
+        CallToolResult::error(content)
+    };
+    result.structured_content = Some(reply);
+    result
+}
+
+fn call(name: &str, arguments: Option<JsonObject>) -> CallToolResult {
+    let mut arguments = arguments.unwrap_or_default();
+    let show = PICTURES.contains(&name)
+        && match arguments.remove("show") {
+            None => true,
+            Some(Value::Bool(b)) => b,
+            _ => return result(crate::failure("bad_value", "show must be true or false"), None),
+        };
+    let mut picture = None;
+    let reply = crate::request(name, arguments.into(), |reply| {
+        if show
+            && reply["ok"] == true
+            && let Some(path) = reply["result"]["path"].as_str()
+            && path.to_ascii_lowercase().ends_with(".png")
+        {
+            match read_preview(path) {
+                Ok(data) => picture = Some(data),
+                Err(message) => {
+                    if let Some(warnings) = reply["warnings"].as_array_mut() {
+                        warnings.push(json!({"code":"preview_omitted", "message":message}));
+                    }
+                }
+            }
+        }
+    })
+    .unwrap_or_else(|e| e);
+    result(reply, picture)
 }
 
 impl ServerHandler for Server {
@@ -86,4 +136,46 @@ pub fn serve() -> Result<(), Box<dyn std::error::Error>> {
         Server.serve(rmcp::transport::stdio()).await?.waiting().await?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_is_described_and_only_images_have_show() {
+        let list = tools();
+        assert_eq!(list.len(), COMMANDS.len());
+        for tool in list {
+            let schema = &tool.input_schema;
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            assert_eq!(
+                schema["properties"]["show"].is_object(),
+                PICTURES.contains(&tool.name.as_ref())
+            );
+            if tool.name == "batch" {
+                assert_eq!(schema["properties"]["steps"]["type"], "array");
+                assert_eq!(schema["required"], json!(["steps"]));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_show_is_an_actionable_tool_error() {
+        let arguments = JsonObject::from_iter([("show".into(), json!("false"))]);
+        let reply = call("render", Some(arguments));
+        assert_eq!(reply.is_error, Some(true));
+        assert_eq!(reply.structured_content.unwrap()["error"]["code"], "bad_value");
+        assert_eq!(reply.content.len(), 1);
+    }
+
+    #[test]
+    fn inline_preview_requires_png_and_stops_at_limit() {
+        assert!(png_preview(&b"not an image"[..]).is_err());
+        let png = &b"\x89PNG\r\n\x1a\n"[..];
+        assert_eq!(png_preview(png).unwrap(), png);
+        let err = png_preview(png.chain(std::io::repeat(0))).unwrap_err();
+        assert!(err.contains("4 MiB"));
+    }
 }

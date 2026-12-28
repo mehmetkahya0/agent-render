@@ -343,16 +343,25 @@ int32_t ar_create(const char *kernel_dir, const char *cache_dir, ArCtx **out)
   return guard([&] {
     SetUnhandledExceptionFilter(log_crash);
     path_init(kernel_dir, cache_dir);
-    vector<DeviceInfo> devices = Device::available_devices(DEVICE_MASK_OPTIX);
+    char value[32] = {};
+    const DWORD len = GetEnvironmentVariableA("AGENT_RENDER_DEVICE", value, sizeof(value));
+    const std::string mode = len >= sizeof(value) ? "invalid" : len ? value : "auto";
+    if (mode != "auto" && mode != "optix" && mode != "cuda" && mode != "cpu") {
+      fail("AGENT_RENDER_DEVICE must be auto, optix, cuda or cpu");
+    }
+    vector<DeviceInfo> devices;
+    if (mode == "auto" || mode == "optix") {
+      devices = Device::available_devices(DEVICE_MASK_OPTIX);
+    }
     const bool optix = !devices.empty();
-    if (!optix) {
+    if (!optix && (mode == "auto" || mode == "cuda")) {
       devices = Device::available_devices(DEVICE_MASK_CUDA);
     }
-    if (devices.empty()) {
+    if (devices.empty() && (mode == "auto" || mode == "cpu")) {
       devices = Device::available_devices(DEVICE_MASK_CPU);
     }
     if (devices.empty()) {
-      fail("no render device found");
+      fail("no device for " + mode + ". Check the NVIDIA driver or set AGENT_RENDER_DEVICE=cpu and restart");
     }
     unique_ptr<ArCtx> c = make_unique<ArCtx>();
     c->optix = optix;
@@ -659,6 +668,11 @@ int32_t ar_render(ArCtx *c, const ArRender *r, float *rgba, int32_t *samples_don
     {
       const thread_scoped_lock lock(c->scene->mutex);
       apply_camera(c, r->width, r->height);
+      Background *bg = c->scene->background;
+      bg->set_transparent(r->transparent != 0);
+      if (bg->is_modified()) {
+        bg->tag_update(c->scene);
+      }
       Integrator *in = c->scene->integrator;
       in->set_max_bounce(r->max_bounces);
       in->set_max_diffuse_bounce(r->diffuse_bounces);
