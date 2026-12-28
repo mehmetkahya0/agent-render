@@ -15,7 +15,7 @@ using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
-class Studio {
+partial class Studio {
     readonly string root = AppDomain.CurrentDomain.BaseDirectory;
     readonly Window w;
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 64000000 };
@@ -59,6 +59,7 @@ class Studio {
 
     async Task Run(string message,Func<Task> action,bool test=false){
         if(working)return;
+        InvalidateLive();
         working=true;
         warning=null;
         Get<Grid>("Work").IsEnabled=false;
@@ -73,6 +74,7 @@ class Studio {
             MessageBox.Show(w,e.Message,"Could not complete the action",MessageBoxButton.OK,MessageBoxImage.Warning);
         }finally{
             working=false;
+            if(solidVisible)Schedule();
             Get<Grid>("Work").IsEnabled=true;
             Get<ProgressBar>("BusyBar").IsIndeterminate=false;
         }
@@ -101,6 +103,7 @@ class Studio {
         Filter();
         if(target!=null)List.ScrollIntoView(target);
         await Inspect(target);
+        await ReloadGeometry(state);
     }
     static double Number(string s){
         if(!double.TryParse(s.Replace(',','.'),NumberStyles.Float,CultureInfo.InvariantCulture,out var d)||double.IsNaN(d)||double.IsInfinity(d))
@@ -155,6 +158,7 @@ class Studio {
         Btn("Apply").IsEnabled=Btn("Delete").IsEnabled=false;
         if(name==null)return;
         var item=await Call("inspect",new {target=name});
+        selectedBounds=item.ContainsKey("bounds") ? item["bounds"] as Map : null;
         Field(item,"position","Position  ·  X   Y   Z");
         Field(item,"rotation","Rotation  ·  degrees");
         Field(item,"scale","Scale");
@@ -182,16 +186,22 @@ class Studio {
         using(var stream=new MemoryStream(bytes)){
             image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.StreamSource=stream;image.EndInit();image.Freeze();
         }
+        solidVisible=false;
+        Get<Grid>("LiveFrame").Visibility=Visibility.Collapsed;
+        Get<ScrollViewer>("Viewport").Visibility=Visibility.Visible;
         png=example?null:bytes;
         Get<Image>("Picture").Source=image;
         Label("Caption").Text=caption;
-        Btn("Save").IsEnabled=!example;
+        Btn("Zoom").IsEnabled=Btn("Save").IsEnabled=!example;
         Get<Border>("Empty").Visibility=Visibility.Collapsed;
         Label("Info").Text=example?"Click Sample Scene to load and edit the model.":image.PixelWidth+" × "+image.PixelHeight+" px";
         Fit(false);
     }
     void Dirty(){
-        png=null;Btn("Save").IsEnabled=false;
+        if(hasGeometry){DisplaySolid();return;}
+        Get<Grid>("LiveFrame").Visibility=Visibility.Collapsed;
+        solidVisible=false;
+        png=null;Btn("Zoom").IsEnabled=Btn("Save").IsEnabled=false;
         Label("Caption").Text="Preview";
         Get<Image>("Picture").Source=null;
         Get<Border>("Empty").Visibility=Visibility.Visible;
@@ -201,6 +211,7 @@ class Studio {
     async Task Render(bool views=false){
         var a=new Map{{"width",Int("W")},{"height",Int("H")},{"samples",Int("Samples")},{"exposure",Number(Box("Exposure").Text)},{"out",Path.Combine(scratch,"render.png")}};
         if(!views){
+            if(moved && hasGeometry)SetPose(a);
             a["transparent"]=Get<CheckBox>("Alpha").IsChecked==true;
             a["denoise"]=Get<CheckBox>("Denoise").IsChecked==true;
         }
@@ -217,6 +228,8 @@ class Studio {
         ((Map)((Map)steps.Last())["args"])["out"]=Path.Combine(scratch,"demo.png");
         var result=await Call("batch",plan);
         ShowImage((string)result["path"],"Sample Scene");
+        moved=false;
+        Box("W").Text="1440";Box("H").Text="960";
         await Refresh("shell");
     }
     void Bind(string id,Func<Task> f)=>Btn(id).Click+=async(s,e)=>await Run(Btn(id).Content+" …",f);
@@ -224,23 +237,24 @@ class Studio {
         using(var stream=typeof(Studio).Assembly.GetManifestResourceStream("Main.xaml"))w=(Window)XamlReader.Load(stream);
         w.Width=Math.Min(w.Width,SystemParameters.WorkArea.Width);
         w.Height=Math.Min(w.Height,SystemParameters.WorkArea.Height);
-        w.Closing+=(s,e)=>{if(working)e.Cancel=true;};
-        w.Closed+=(s,e)=>{try{foreach(var n in new[]{"demo.png","render.png"})File.Delete(Path.Combine(scratch,n));Directory.Delete(scratch);}catch(IOException){}};
+        InitOrbit();
+        w.Closing+=(s,e)=>{if(working)e.Cancel=true;else InvalidateLive();};
+        w.Closed+=(s,e)=>{try{foreach(var n in new[]{"demo.png","render.png","live.png","motion.png","geometry.glb"})File.Delete(Path.Combine(scratch,n));Directory.Delete(scratch);}catch(IOException){}};
         List.SelectionChanged+=async(s,e)=>{
             if(!working && List.SelectedItem is string n) await Run("Loading properties…",()=>Inspect(n));
         };
         Box("Search").TextChanged+=(s,e)=>Filter();
-        Btn("Zoom").Click+=(s,e)=>Fit(!zoom);
+        Btn("Zoom").Click+=(s,e)=>{if(png!=null){InvalidateLive();Fit(!zoom);}};
         Bind("Render",()=>Render());Bind("Views",()=>Render(true));
         Bind("Refresh",async()=>{await Refresh(target);Dirty();});
         Bind("Checkpoint",async()=>{await Call("checkpoint");Btn("Restore").IsEnabled=true;});
-        Bind("Restore",async()=>{if(Confirm("Replace the current scene with the last checkpoint? Unsaved changes will be lost.")){await Call("restore");await Refresh();Dirty();}});
+        Bind("Restore",async()=>{if(Confirm("Replace the current scene with the last checkpoint? Unsaved changes will be lost.")){await Call("restore");moved=false;await Refresh();Dirty();}});
         Bind("New",async()=>{if(Confirm("Clear the current scene? Unsaved changes will be lost.")){await Call("reset",new{confirm=true});await Refresh();Dirty();}});
         Bind("Demo",async()=>{if(Confirm("Replace the current scene with the sample scene? Unsaved changes will be lost."))await Demo();});
         Bind("Open",async()=>{
             var d=new OpenFileDialog{Filter="3D scene|*.glb;*.gltf"};
             if(d.ShowDialog(w)==true && Confirm("Replace the current scene with the selected file? Unsaved changes will be lost.")){
-                await Call("open",new{path=d.FileName});await Refresh();Dirty();
+                await Call("open",new{path=d.FileName});moved=false;await Refresh();Dirty();
             }
         });
         Bind("Export",async()=>{
@@ -288,6 +302,7 @@ class Studio {
                 if(test){
                     await Task.Delay(350);
                     Capture();
+                    await TestOrbit();
                     await Run("Test",async()=>{await Render();await Render(true);},true);
                     File.WriteAllText(Path.Combine(root,"studio-ok.txt"),names.Count.ToString());
                     await Call("stop"); w.Close();
@@ -295,11 +310,11 @@ class Studio {
             }catch(Exception ex){File.WriteAllText(Path.Combine(root,"studio-error.txt"),ex.ToString());Environment.Exit(1);}
         };
     }
-    void Capture(){
+    void Capture(string file="studio.png"){
         var t=new RenderTargetBitmap((int)w.ActualWidth,(int)w.ActualHeight,96,96,PixelFormats.Pbgra32);
         t.Render(w);
         var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(t));
-        using(var f=File.Create(Path.Combine(root,"studio.png")))encoder.Save(f);
+        using(var f=File.Create(Path.Combine(root,file)))encoder.Save(f);
     }
     [STAThread] public static void Main(string[] args){
         bool test=args.Contains("--self-test");

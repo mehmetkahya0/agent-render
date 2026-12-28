@@ -137,6 +137,7 @@ impl Engine {
         let mut out = self.world.summary();
         out["device"] = json!(self.cycles.device());
         out["version"] = json!(env!("CARGO_PKG_VERSION"));
+        out["view"] = self.world.viewport();
         out["has_checkpoint"] = json!(self.checkpoint.is_some());
         out["renders"] = json!(self.renders);
         out["pid"] = json!(std::process::id());
@@ -234,6 +235,8 @@ impl Engine {
         let view_name = a.string("view")?.unwrap_or_else(|| "agx".into());
         let look = a.string("look")?;
         let out = a.string("out")?;
+        let temporary = world::View::temporary(&mut a)?;
+        let preview = a.boolean("preview")?.unwrap_or(false);
         let linear_out = a.string("linear_out")?;
         if linear_out
             .as_ref()
@@ -245,7 +248,8 @@ impl Engine {
         if !["agx", "standard"].contains(&view_name.as_str()) {
             return Err(Error::new("bad_value", "view must be agx or standard"));
         }
-        let out = self.output(cwd, out, "latest.png")?;
+        let default = if preview { "preview.png" } else { "latest.png" };
+        let out = self.output(cwd, out, default)?;
         let agx = view_name == "agx";
         let ocio = if agx {
             self.ocio_config(warnings)
@@ -279,7 +283,10 @@ impl Engine {
         self.ensure_open()?;
         let start = Instant::now();
         let aspect = width as f32 / height as f32;
-        let view = self.world.view(aspect)?;
+        let view = match temporary {
+            Some(view) => view,
+            None => self.world.view(aspect)?,
+        };
         let lit = self.world.prepare_lighting(&self.cycles)?;
         self.cycles.camera(&view.camera, view.matrix)?;
         let (mut pixels, samples_done) = self.cycles.render(&params)?;
@@ -300,7 +307,9 @@ impl Engine {
         let save_ms = ms(t);
         self.world.problems(&view, aspect, lit, warnings);
         warnings.extend(picture.problems());
-        self.previous = self.latest.replace(picture);
+        if !preview {
+            self.previous = self.latest.replace(picture);
+        }
         self.renders += 1;
         Ok(json!({
             "path": out,

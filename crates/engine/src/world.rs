@@ -59,6 +59,37 @@ pub struct View {
     pub matrix: Mat4,
 }
 
+impl View {
+    /// One-shot perspective camera, independent of the document and active camera.
+    pub fn temporary(a: &mut Args) -> Result<Option<Self>> {
+        let eye = a.point("eye")?;
+        let aim = a.point("aim")?;
+        let vfov = a.number("vfov", 0.1, 179.0)?;
+        let (eye, aim) = match (eye, aim, vfov) {
+            (None, None, None) => return Ok(None),
+            (Some(eye), Some(aim), _) => (eye, aim),
+            _ => return Err(Error::new("missing_field", "temporary views need both eye and aim")),
+        };
+        let rotation = look_rotation(eye, aim)
+            .map_err(|_| Error::new("bad_value", "eye and aim must be distinct, finite points"))?;
+        let distance = eye.distance(aim);
+        if !distance.is_finite() || distance > f32::MAX / 1000.0 {
+            return Err(Error::new("bad_value", "view distance is too large"));
+        }
+        let camera = Camera {
+            yfov: vfov.unwrap_or(40.0).to_radians(),
+            znear: (distance * 1e-4).clamp(1e-8, 0.01),
+            zfar: (distance * 1000.0).max(1e5),
+            ..Default::default()
+        };
+        Ok(Some(Self {
+            name: "viewport".into(),
+            camera,
+            matrix: Mat4::from_rotation_translation(rotation, eye),
+        }))
+    }
+}
+
 /// Rotation that points local -Z from `from` towards `to`, keeping +Y up.
 fn look_rotation(from: Vec3, to: Vec3) -> Result<Quat> {
     let back = (from - to)
@@ -827,6 +858,48 @@ impl World {
         Ok(perspective(self.bounds().ok_or_else(empty_scene)?, aspect))
     }
 
+    /// Orbit seed for Studio. A perspective camera keeps its actual forward vector.
+    /// Projecting the pivot onto it prevents the first drag from recentering the shot.
+    pub fn viewport(&self) -> Value {
+        let Some(bounds) = self.bounds() else { return Value::Null };
+        let active = self.camera.is_some_and(|id| {
+            self.items[id].node.camera.as_ref().is_some_and(|c| c.ortho.is_none())
+        });
+        let view = if active {
+            // World::view includes every parent transform, just like the renderer.
+            let Ok(view) = self.view(1.5) else { return Value::Null };
+            view
+        } else {
+            perspective(bounds, 1.5)
+        };
+        let (_, rotation, eye) = view.matrix.to_scale_rotation_translation();
+        let Some(forward) = (rotation * Vec3::NEG_Z).try_normalize() else {
+            return Value::Null;
+        };
+        // For an explicitly framed shot, omit flat backdrops when finding the subject.
+        let (lo, hi) = if active {
+            (0..self.items.len())
+                .filter(|&i| self.is_visible(i))
+                .filter_map(|i| self.item_bounds(i))
+                .filter(|&(a, b)| {
+                    let span = b - a;
+                    span.min_element() > span.max_element() * 1e-5
+                })
+                .reduce(union)
+                .unwrap_or(bounds)
+        } else {
+            bounds
+        };
+        let depth = ((lo * 0.5 + hi * 0.5) - eye).dot(forward);
+        let distance = if depth > 0.0 { depth } else { (hi - lo).length().max(1e-3) };
+        let aim = eye + forward * distance;
+        if !aim.is_finite() || aim == eye {
+            return Value::Null;
+        }
+        json!({"eye": numbers(&eye.to_array()), "aim": numbers(&aim.to_array()),
+               "vfov": number(view.camera.yfov.to_degrees())})
+    }
+
     /// Front, right side, top and perspective around the scene or one object.
     pub fn around(&self, target: Option<&str>, aspect: f32) -> Result<[View; 4]> {
         let bounds = match target {
@@ -1238,6 +1311,53 @@ fn distance(a: &str, b: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_uses_parent_rotation_and_ignores_flat_backdrops() {
+        let mut world = World::default();
+        assert!(world.viewport().is_null());
+        let subject = world.add_mesh(vec![shapes::cube([1.0; 3])]);
+        world.add_node(Node { mesh: Some(subject), ..Default::default() }, None);
+        let floor = world.add_mesh(vec![shapes::plane([100.0; 2])]);
+        let mut ground = Node { mesh: Some(floor), ..Default::default() };
+        ground.local.translation = Vec3::new(30.0, -0.5, 0.0);
+        world.add_node(ground, None);
+        let mut rig = Node::default();
+        rig.local.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let parent = world.add_node(rig, None);
+        let mut hero = Node {
+            parent: Some(parent),
+            camera: Some(Camera::default()),
+            ..Default::default()
+        };
+        hero.local.translation = Vec3::Z * 4.0;
+        world.camera = Some(world.add_node(hero, None));
+        let view = world.viewport();
+        let position = |field: &str| {
+            let xyz: [f32; 3] = serde_json::from_value(view[field].clone()).unwrap();
+            Vec3::from(xyz)
+        };
+        assert!(position("eye").abs_diff_eq(Vec3::X * 4.0, 1e-5));
+        assert!(position("aim").abs_diff_eq(Vec3::ZERO, 1e-5));
+    }
+
+    #[test]
+    fn temporary_view_requires_a_valid_pair_and_handles_poles() {
+        let parse = |v| View::temporary(&mut Args::new(v).unwrap());
+        assert!(parse(json!({})).unwrap().is_none());
+        for invalid in [
+            json!({"vfov":30}),
+            json!({"eye":[1,2,3]}),
+            json!({"aim":[1,2,3]}),
+            json!({"eye":[0,0,0],"aim":[0,0,0]}),
+            json!({"eye":[0,0,1],"aim":[0,0,0],"vfov":180}),
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+        let view = parse(json!({"eye":[0,1,0],"aim":[0,0,0],"vfov":27})).unwrap().unwrap();
+        assert!(view.matrix.transform_vector3(Vec3::NEG_Z).abs_diff_eq(Vec3::NEG_Y, 1e-5));
+        assert!((view.camera.yfov.to_degrees() - 27.0).abs() < 1e-4);
+    }
 
     #[test]
     fn automatic_framing_shows_every_corner() {

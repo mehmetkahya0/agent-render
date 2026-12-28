@@ -1,4 +1,4 @@
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Agent Render Studio" Width="1300" Height="830" MinWidth="960" MinHeight="640" WindowStartupLocation="CenterScreen" Background="#111316" Foreground="#EFF1F4" FontFamily="Segoe UI" FontSize="13">
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Agent Render Studio   ·   Live View" Width="1300" Height="830" MinWidth="960" MinHeight="640" WindowStartupLocation="CenterScreen" Background="#111316" Foreground="#EFF1F4" FontFamily="Segoe UI" FontSize="13">
 <Window.Resources>
  <Style TargetType="ScrollBar"><Style.Triggers><Trigger Property="Orientation" Value="Vertical">
  <Setter Property="Width" Value="9"/>
@@ -55,12 +55,22 @@
  </DockPanel>
  <DockPanel Grid.Row="1" Grid.Column="1">
  <Grid DockPanel.Dock="Top" Height="51" Margin="16,0">
- <TextBlock Name="Caption" FontWeight="SemiBold" VerticalAlignment="Center" Text="Preview"/>
+ <TextBlock Name="Caption" Margin="0,0,158,0" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" VerticalAlignment="Center" Text="Preview"/>
  <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center"><Button Name="Views" Content="Four Views" Padding="10,6"/><Button Name="Zoom" Margin="5,0,0,0" Content="1:1" Padding="10,6"/></StackPanel>
  </Grid>
  <TextBlock Name="Info" DockPanel.Dock="Bottom" Margin="16,13" Foreground="#A9B1BC" TextWrapping="Wrap"/>
- <Grid Margin="15,0" ClipToBounds="True"><Grid.Background><DrawingBrush TileMode="Tile" Viewport="0,0,22,22" ViewportUnits="Absolute"><DrawingBrush.Drawing><GeometryDrawing Brush="#181B20" Geometry="M0,0 H22 V22 H0 Z M0,0 H11 V11 H0 Z M11,11 H22 V22 H11 Z"/></DrawingBrush.Drawing></DrawingBrush></Grid.Background>
- <ScrollViewer Name="Viewport" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"><Image Name="Picture" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/></ScrollViewer>
+ <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" Margin="16,7,0,0">
+ <CheckBox Name="Live" Content="Live Cycles" IsChecked="True" VerticalAlignment="Center" Margin="0,0,14,0" ToolTip="Automatically refine the viewport with Cycles when motion settles"/>
+ <Button Name="Frame" Content="Frame" Padding="10,5" ToolTip="Center on the selected object (F)"/>
+ <Button Name="HomeView" Content="Camera" Padding="10,5" Margin="5,0" ToolTip="Return to the original scene camera (Home)"/>
+ <Button Name="KeepView" Content="Keep View" Padding="9,5" Margin="0,0,5,0" IsEnabled="False" ToolTip="Add this view as a new scene camera without overwriting the previous one"/>
+ <Button Name="Solid" Content="3D View" Padding="10,5" ToolTip="Return to the interactive viewport"/>
+</StackPanel>
+<Grid Name="Stage" Margin="15,0" ClipToBounds="True" Focusable="True"><Grid.Background><DrawingBrush TileMode="Tile" Viewport="0,0,22,22" ViewportUnits="Absolute"><DrawingBrush.Drawing><GeometryDrawing Brush="#181B20" Geometry="M0,0 H22 V22 H0 Z M0,0 H11 V11 H0 Z M11,11 H22 V22 H11 Z"/></DrawingBrush.Drawing></DrawingBrush></Grid.Background>
+ <Grid Name="LiveFrame" HorizontalAlignment="Center" VerticalAlignment="Center" Background="#353D46" Visibility="Collapsed">
+ <Viewport3D Name="Space" IsHitTestVisible="False"/>
+</Grid>
+<ScrollViewer Name="Viewport" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"><Image Name="Picture" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/></ScrollViewer>
  <Border Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center" Background="#EE22262C" Padding="24,18" CornerRadius="9"><TextBlock Name="Hint" TextWrapping="Wrap" TextAlignment="Center" Text="Open a scene or add an object."/></Border>
  </Grid>
  </DockPanel>
@@ -73,6 +83,7 @@
  <UniformGrid Columns="2"><TextBox Name="W" Text="1280" Margin="0,0,3,0"/><TextBox Name="H" Text="720" Margin="3,0,0,0"/></UniformGrid>
  <UniformGrid Columns="2"><TextBlock Style="{StaticResource Label}">Samples</TextBlock><TextBlock Style="{StaticResource Label}">Exposure</TextBlock><TextBox Name="Samples" Text="32" Margin="0,0,3,0"/><TextBox Name="Exposure" Text="0" Margin="3,0,0,0"/></UniformGrid>
  <CheckBox Name="Denoise" IsChecked="True" Content="Denoise"/><CheckBox Name="Alpha" Content="Transparent background"/>
+ <CheckBox Name="Trace" Content="Trace during motion" IsChecked="True" IsEnabled="{Binding IsChecked, ElementName=Live}" ToolTip="Continuously sample the latest viewpoint in Cycles. Turn off for smoother navigation on heavy scenes."/>
  <Border Height="1" Background="#353941" Margin="0,14"/>
  <TextBlock Style="{StaticResource Head}" Text="Properties"/><TextBlock Name="Selected" Text="Select an object" Foreground="#FFB768" Margin="0,8" TextWrapping="Wrap"/>
  <StackPanel Name="Fields"/>

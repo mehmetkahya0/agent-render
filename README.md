@@ -1,8 +1,8 @@
-# Agent Render Studio
+# Agent Render Studio · Live View
 
 **Model, light and render a 3D scene from a Windows desktop, a PowerShell script or an AI assistant.** All three interfaces control the same local Cycles renderer. You can build a scene in Studio, have Codex adjust the lights and save the final image from the command line.
 
-![Agent Render Studio showing the sample camera, object list and material controls](docs/studio.png)
+![Live Cycles after orbiting the sample camera](docs/studio.png)
 
 | I want to… | Start here |
 |---|---|
@@ -56,11 +56,38 @@ Look for `"ok":true` and the `device` field from `doctor`. On the reference lapt
 
 ## Studio walkthrough
 
+### Orbit and render in real time
+
+Open a GLB or click **Sample Scene** to load actual geometry. The initial sample picture is a placeholder. Drag inside the center panel after a model has loaded. Navigation changes the viewpoint, leaving the objects and saved cameras untouched.
+
+| Control | Action |
+|---|---|
+| Left or middle mouse drag | Orbit around the current pivot. |
+| Shift + drag, or right mouse drag | Pan parallel to the image plane. |
+| Scroll wheel | Dolly toward or away from the pivot. |
+| Select a mesh or group, then **Frame** or **F** | Center the orbit on the selected object and fit it in view. For the sample, select `camera_body` to exclude the studio floor. |
+| **Camera** or **Home** | Return to the active scene camera or automatic framing. |
+| **Keep View** | Create and activate a new perspective camera named Orbit at the current viewpoint. Existing cameras are kept. Save a GLB to persist the new camera. |
+| **3D View** | Return from a saved image, pixel zoom or four-view sheet to the interactive view. |
+| **Render** | Produce a full-size image at the selected viewpoint using the render settings. Then click **Save PNG**. |
+
+In **1:1** image mode, click **Fit** or **3D View** before navigating. Keyboard shortcuts are inactive while a text field has focus. Avoid placing the camera inside geometry. If a large floor fills the frame, select your model in the list and press **Frame**.
+
+#### Choose the preview mode
+
+- **Live Cycles** and **Trace during motion** are on by default. Studio draws the geometry immediately, then requests low-resolution Cycles images as you navigate. The motion pass uses two samples and a maximum long edge of 448 pixels. Each new request uses the most recent pose, so a long drag cannot build up a queue of obsolete frames.
+- If navigation lags, clear **Trace during motion**. You get the interactive solid view during movement and automatic Cycles refinement after settling. This works well for CPU rendering and dense scenes.
+- Clear **Live Cycles** for solid navigation alone. **Render** still uses Cycles. The solid view uses simplified lighting, approximate materials and lower-detail geometry on dense meshes. These approximations do not alter the scene or its saved GLB.
+- After about 175 ms without navigation, the live renderer requests up to 512 pixels at two samples, then up to 1024 pixels at 16 samples. It respects smaller requested dimensions and sample counts. The footer identifies preview resolution. **Save PNG** saves the displayed image, so use **Render** first for full quality.
+- An existing orthographic camera uses a perspective starting point for orbiting. **Camera** restores the original camera for Cycles. Interactive views use an upright perspective lens without the scene camera's depth of field. A custom angle stays local to Studio until you click **Keep View**.
+
+The first render may take longer while the driver loads kernels. Speed depends on the scene, GPU and settings. Studio reloads a temporary geometry snapshot after scene edits. Use **Refresh** after changing the scene through MCP or the CLI.
+
 ### Render the sample camera
 
 1. Start Studio. An empty scene shows a **sample image**. This is a reference image. Loading the model is a separate step.
 2. Click **Sample Scene**. Save any work you want to keep before accepting the replacement prompt. Wait for the progress bar to finish. The scene list should contain 331 entries including groups, cameras and lights.
-3. Search for `shell` and select it. Under **Properties**, choose **Choose Color**, select a new finish, then click **Apply Changes**. The old image clears when the scene changes.
+3. Search for `shell` and select it. Under **Properties**, choose **Choose Color**, select a new finish, then click **Apply Changes**. The viewport updates after the edit.
 4. Set width to `1440`, height to `960` and samples to `32`. Leave **Denoise** enabled. Click **Render**. The center panel displays the new image and the footer reports timing. Use **1:1** to inspect the pixels and **Fit** to see the entire image again.
 5. Click **Save PNG** and choose an image filename. Click **Save GLB** to keep the editable scene as well. You need both files if you want a finished picture and a model you can reopen later.
 
@@ -80,7 +107,7 @@ Look for `"ok":true` and the `device` field from `doctor`. On the reference lapt
 - **Search** filters the scene list by name. Clear the search to see all nodes. Properties are local to the selected node's parent. Apply edits before switching selection.
 - **Create Checkpoint** keeps a single in-memory snapshot. The next checkpoint replaces it. **Restore Checkpoint** replaces the scene with the saved snapshot and clears image history. Checkpoints do not survive process exit.
 - **Delete** removes the selected node after confirmation. A group with children requires the explicit CLI or MCP option `recursive=true`.
-- **Refresh** (↻) reloads the scene list after a CLI or MCP edit. Render again to see the result. The center panel shows finished renders. Use Four Views to check the model from other directions.
+- **Refresh** (↻) reloads the scene list after a CLI or MCP edit. With Live Cycles enabled the view refines automatically. Use Four Views to check the model from other directions.
 - **Open Scene** accepts GLB and glTF. **Save GLB** writes the scene. **Save PNG** writes the current picture. The temporary Studio preview is not a durable output file.
 - Studio periodically checks the session while open. With the default idle timeout this keeps the scene alive. Save a GLB before closing, changing device or stopping the background process.
 
@@ -318,6 +345,16 @@ The broad key creates a large reflection and the narrower rim separates the silh
 
 For custom geometry, `kind=mesh` accepts an array of XYZ vertices and zero-based faces in counter-clockwise order. Triangulate concave polygons first. Use [the modeling guide](docs/modeling.md) for dimensions, groups and boolean edge cases.
 
+### Render from a temporary viewpoint
+
+Use `status` to read `view.eye`, `view.aim` and `view.vfov`. The field is null without visible geometry. A client can pass a temporary position and target to `render` without changing the active camera.
+
+```powershell
+.\agent-render.exe render 'eye=[3,2,4]' 'aim=[0,0.8,0]' vfov=35 preview=true width=640 height=400 samples=4 out=orbit.png
+```
+
+Supply both vectors in world coordinates. The vertical field of view defaults to 40 degrees. Use distinct points. With `preview=true`, normal image comparison history is preserved and the default file is `renders\preview.png`. Preview calls still count toward the render total. The same fields are available through MCP.
+
 ## Render settings
 
 | Goal | Suggested settings | Trade-off |
@@ -544,10 +581,11 @@ The package script builds Studio, checks the runtime files and generates an outp
 To run integration tests from the source root, point `$exe` at the complete Windows package. Each example below uses a separate test workspace or session. The Codex test requires Codex CLI and its app-server protocol. It uses a temporary client configuration without sending a model prompt.
 
 ```powershell
-$exe = (Resolve-Path '..\out\agent-render-1.0.0-studio-en-windows-x64\agent-render.exe').Path
+$exe = (Resolve-Path '..\out\agent-render-1.0.0-live-windows-x64\agent-render.exe').Path
 py -3 tests/daemon.py $exe
 py -3 tests/modeling.py $exe
 py -3 tests/device.py $exe cpu
+py -3 tests/viewpoint.py $exe
 py -3 tests/codex_mcp.py $exe ..\bench\codex-en
 ```
 
@@ -555,4 +593,4 @@ py -3 tests/codex_mcp.py $exe ..\bench\codex-en
 
 The desktop interface covers common edits. Advanced operations such as solid booleans, custom meshes and long batches are available through the CLI or MCP. The renderer produces still images. It does not directly edit Blender project files. Support for a scene feature in Agent Render does not guarantee another glTF viewer will preserve it.
 
-Review [NOTICE.md](NOTICE.md) and the packaged license files before redistribution or commercial use. The English edition uses the same 1.0.0 engine and command protocol. Windows can display its own file dialogs, color picker and system error details in the operating system's language.
+Review [NOTICE.md](NOTICE.md) and the packaged license files before redistribution or commercial use. The Live View package adds optional camera fields to the 1.0.0 protocol. Windows can display its own file dialogs, color picker and system error details in the operating system's language.
