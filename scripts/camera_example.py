@@ -113,9 +113,9 @@ for name,pos,size,power,color in [
          color=color, size=size, power=power)
 step("create", kind="camera", name="product", position=[3.82,3.32,7.34],
      look_at=[0,.92,.196], fov=19.8)
-step("render", width=1440, height=960, samples=64, out="kamera.png")
+step("render", width=1440, height=960, samples=64, out="camera.png")
 assert len(steps) <= 512
-out = Path(__file__).resolve().parents[1] / "examples" / "kamera.json"
+out = Path(__file__).resolve().parents[1] / "examples" / "camera.json"
 out.parent.mkdir(exist_ok=True)
 out.write_text('{"compact":true,"steps":[\n' + ',\n'.join(json.dumps(s, separators=(',',':')) for s in steps) + '\n]}\n',encoding="utf8")
 print(out, len(steps))

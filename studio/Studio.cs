@@ -46,7 +46,7 @@ class Studio {
                 p.StandardInput.Close();
                 string text=p.StandardOutput.ReadToEnd();
                 p.WaitForExit();
-                if(text.Length==0) throw new Exception("Motor yanıt vermedi. Kod "+p.ExitCode);
+                if(text.Length==0) throw new Exception("The renderer did not respond. Exit code "+p.ExitCode);
                 return text;
             }
         });
@@ -66,11 +66,11 @@ class Studio {
         Status(message);
         try{
             await action();
-            Status(warning==null?"Hazır":"⚠  "+warning);
+            Status(warning==null?"Ready":"⚠  "+warning);
         } catch(Exception e){
-            Status("Hata · "+e.Message);
+            Status("Error · "+e.Message);
             if(test)throw;
-            MessageBox.Show(w,e.Message,"İşlem tamamlanamadı",MessageBoxButton.OK,MessageBoxImage.Warning);
+            MessageBox.Show(w,e.Message,"Could not complete the action",MessageBoxButton.OK,MessageBoxImage.Warning);
         }finally{
             working=false;
             Get<Grid>("Work").IsEnabled=true;
@@ -95,7 +95,7 @@ class Studio {
             if(items.Length==0)break;
             names.AddRange(items.Cast<Map>().Select(i=>(string)i["name"]));
         }while(names.Count<Convert.ToInt32(page["total"]));
-        Label("Count").Text="Sahne  ·  "+names.Count;
+        Label("Count").Text="Scene  ·  "+names.Count;
         target=select!=null && names.Contains(select)? select : names.FirstOrDefault();
         Box("Search").Clear();
         Filter();
@@ -104,11 +104,11 @@ class Studio {
     }
     static double Number(string s){
         if(!double.TryParse(s.Replace(',','.'),NumberStyles.Float,CultureInfo.InvariantCulture,out var d)||double.IsNaN(d)||double.IsInfinity(d))
-            throw new Exception("Geçerli bir sayı girin.");
+            throw new Exception("Enter a valid number.");
         return d;
     }
     int Int(string id){
-        if(!int.TryParse(Box(id).Text,out int n)||n<=0)throw new Exception("Boyut ve örnek sayısı pozitif tam sayı olmalı.");
+        if(!int.TryParse(Box(id).Text,out int n)||n<=0)throw new Exception("Width, height and samples must be positive whole numbers.");
         return n;
     }
     void Field(Map src,string key,string title){
@@ -127,7 +127,7 @@ class Studio {
             var rgb=texts.Select(v=>Byte(Math.Max(0,Number(v)))).ToArray();
             var chip=new Border{Width=52,Height=15,CornerRadius=new CornerRadius(3),Margin=new Thickness(0,0,10,0)};
             var content=new StackPanel{Orientation=Orientation.Horizontal};
-            content.Children.Add(chip); content.Children.Add(new TextBlock{Text="Renk seç"});
+            content.Children.Add(chip); content.Children.Add(new TextBlock{Text="Choose Color"});
             var pick=new Button{Content=content,Margin=new Thickness(0,5,3,0),Padding=new Thickness(6)};
             chip.Background=new SolidColorBrush(Color.FromRgb((byte)rgb[0],(byte)rgb[1],(byte)rgb[2]));
             pick.Click+=(s,e)=>{
@@ -151,21 +151,21 @@ class Studio {
     async Task Inspect(string name){
         target=name;
         editors.Clear(); Get<StackPanel>("Fields").Children.Clear();
-        Label("Selected").Text=name??"Bir nesne seçin";
+        Label("Selected").Text=name??"Select an object";
         Btn("Apply").IsEnabled=Btn("Delete").IsEnabled=false;
         if(name==null)return;
         var item=await Call("inspect",new {target=name});
-        Field(item,"position","Konum  ·  X   Y   Z");
-        Field(item,"rotation","Dönüş  ·  derece");
-        Field(item,"scale","Ölçek");
-        Field(item,"fov","Görüş açısı");
-        Field(item,"power","Işık gücü");
-        Field(item,"color","Işık rengi  ·  lineer RGB");
+        Field(item,"position","Position  ·  X   Y   Z");
+        Field(item,"rotation","Rotation  ·  degrees");
+        Field(item,"scale","Scale");
+        Field(item,"fov","Field of view");
+        Field(item,"power","Light power");
+        Field(item,"color","Light color  ·  linear RGB");
         if(item.ContainsKey("materials") && ((object[])item["materials"]).Length==1){
             var m=await Call("inspect",new {material=((object[])item["materials"])[0]});
-            Field(m,"color","Renk  ·  lineer RGB");
-            Field(m,"metallic","Metaliklik");
-            Field(m,"roughness","Pürüzlülük");
+            Field(m,"color","Color  ·  linear RGB");
+            Field(m,"metallic","Metallic");
+            Field(m,"roughness","Roughness");
         }
         Btn("Apply").IsEnabled=Btn("Delete").IsEnabled=true;
     }
@@ -174,7 +174,7 @@ class Studio {
         var view=Get<ScrollViewer>("Viewport");
         view.HorizontalScrollBarVisibility=view.VerticalScrollBarVisibility=actual?ScrollBarVisibility.Auto:ScrollBarVisibility.Disabled;
         Get<Image>("Picture").Stretch=actual?Stretch.None:Stretch.Uniform;
-        Btn("Zoom").Content=actual?"Sığdır":"1:1";
+        Btn("Zoom").Content=actual?"Fit":"1:1";
     }
     void ShowImage(string path,string caption,bool example=false){
         var bytes=File.ReadAllBytes(path);
@@ -187,15 +187,15 @@ class Studio {
         Label("Caption").Text=caption;
         Btn("Save").IsEnabled=!example;
         Get<Border>("Empty").Visibility=Visibility.Collapsed;
-        Label("Info").Text=example?"Örnek görüntü   /   Düzenlemek için “Örnek sahne”yi açın.":image.PixelWidth+" × "+image.PixelHeight+" px";
+        Label("Info").Text=example?"Click Sample Scene to load and edit the model.":image.PixelWidth+" × "+image.PixelHeight+" px";
         Fit(false);
     }
     void Dirty(){
         png=null;Btn("Save").IsEnabled=false;
-        Label("Caption").Text="Önizleme";
+        Label("Caption").Text="Preview";
         Get<Image>("Picture").Source=null;
         Get<Border>("Empty").Visibility=Visibility.Visible;
-        Label("Hint").Text=names.Count>0?"Görüntüyü oluşturmak için Render al’a tıklayın.":"Sahne açın veya nesne ekleyin.";
+        Label("Hint").Text=names.Count>0?"Click Render to update the preview.":"Open a scene or add an object.";
         Label("Info").Text="";
     }
     async Task Render(bool views=false){
@@ -205,18 +205,18 @@ class Studio {
             a["denoise"]=Get<CheckBox>("Denoise").IsChecked==true;
         }
         var result=await Call(views?"views":"render",a);
-        ShowImage((string)result["path"],views?"Dört açı":"Kamera");
+        ShowImage((string)result["path"],views?"Four Views":"Camera");
         object ms=result["ms"];
         if(ms is Map timing)ms=timing["total"];
-        Label("Info").Text+="     /     "+a["samples"]+" örnek     /     "+ms+" ms";
+        Label("Info").Text+="     /     "+a["samples"]+" samples     /     "+ms+" ms";
         if(result.ContainsKey("device"))Label("Device").Text=result["device"].ToString();
     }
     async Task Demo(){
-        var plan=(Map)json.DeserializeObject(File.ReadAllText(Path.Combine(root,"examples","kamera.json")));
+        var plan=(Map)json.DeserializeObject(File.ReadAllText(Path.Combine(root,"examples","camera.json")));
         var steps=(object[])plan["steps"];
         ((Map)((Map)steps.Last())["args"])["out"]=Path.Combine(scratch,"demo.png");
         var result=await Call("batch",plan);
-        ShowImage((string)result["path"],"Örnek sahne");
+        ShowImage((string)result["path"],"Sample Scene");
         await Refresh("shell");
     }
     void Bind(string id,Func<Task> f)=>Btn(id).Click+=async(s,e)=>await Run(Btn(id).Content+" …",f);
@@ -227,24 +227,24 @@ class Studio {
         w.Closing+=(s,e)=>{if(working)e.Cancel=true;};
         w.Closed+=(s,e)=>{try{foreach(var n in new[]{"demo.png","render.png"})File.Delete(Path.Combine(scratch,n));Directory.Delete(scratch);}catch(IOException){}};
         List.SelectionChanged+=async(s,e)=>{
-            if(!working && List.SelectedItem is string n) await Run("Özellikler …",()=>Inspect(n));
+            if(!working && List.SelectedItem is string n) await Run("Loading properties…",()=>Inspect(n));
         };
         Box("Search").TextChanged+=(s,e)=>Filter();
         Btn("Zoom").Click+=(s,e)=>Fit(!zoom);
         Bind("Render",()=>Render());Bind("Views",()=>Render(true));
         Bind("Refresh",async()=>{await Refresh(target);Dirty();});
         Bind("Checkpoint",async()=>{await Call("checkpoint");Btn("Restore").IsEnabled=true;});
-        Bind("Restore",async()=>{if(Confirm("Bellekteki sahne geri dönüş noktasıyla değiştirilsin mi?")){await Call("restore");await Refresh();Dirty();}});
-        Bind("New",async()=>{if(Confirm("Kaydedilmemiş değişiklikler kaybolacak. Sahne temizlensin mi?")){await Call("reset",new{confirm=true});await Refresh();Dirty();}});
-        Bind("Demo",async()=>{if(Confirm("Örnek sahne, bellekteki sahnenin yerini alacak. Devam edilsin mi?"))await Demo();});
+        Bind("Restore",async()=>{if(Confirm("Replace the current scene with the last checkpoint? Unsaved changes will be lost.")){await Call("restore");await Refresh();Dirty();}});
+        Bind("New",async()=>{if(Confirm("Clear the current scene? Unsaved changes will be lost.")){await Call("reset",new{confirm=true});await Refresh();Dirty();}});
+        Bind("Demo",async()=>{if(Confirm("Replace the current scene with the sample scene? Unsaved changes will be lost."))await Demo();});
         Bind("Open",async()=>{
-            var d=new OpenFileDialog{Filter="3B sahne|*.glb;*.gltf"};
-            if(d.ShowDialog(w)==true && Confirm("Bellekteki sahne seçilen dosyayla değiştirilsin mi?")){
+            var d=new OpenFileDialog{Filter="3D scene|*.glb;*.gltf"};
+            if(d.ShowDialog(w)==true && Confirm("Replace the current scene with the selected file? Unsaved changes will be lost.")){
                 await Call("open",new{path=d.FileName});await Refresh();Dirty();
             }
         });
         Bind("Export",async()=>{
-            var d=new SaveFileDialog{Filter="GLB|*.glb",FileName="sahne.glb"};
+            var d=new SaveFileDialog{Filter="GLB|*.glb",FileName="scene.glb"};
             if(d.ShowDialog(w)==true)await Call("export",new{path=d.FileName});
         });
         Bind("Save",()=>{
@@ -252,17 +252,17 @@ class Studio {
             if(d.ShowDialog(w)==true)File.WriteAllBytes(d.FileName,png);
             return Task.CompletedTask;
         });
-        Bind("Delete",async()=>{if(Confirm(target+" silinsin mi?")){await Call("remove",new{target});await Refresh();Dirty();}});
+        Bind("Delete",async()=>{if(Confirm("Delete “"+target+"”?")){await Call("remove",new{target});await Refresh();Dirty();}});
         Bind("Apply",async()=>{
             var props=new Map{{"target",target}};
             editors.ForEach(edit=>edit(props));
             if(props.Count>1){await Call("set",props);await Refresh(target);Dirty();}
         });
         var menu=new ContextMenu();
-        foreach(string pair in new[]{"Küp:cube","Küre:sphere","Silindir:cylinder","Koni:cone","Halka:torus","Zemin:plane","Alan ışığı:area_light","Kamera:camera"}){
+        foreach(string pair in new[]{"Cube:cube","Sphere:sphere","Cylinder:cylinder","Cone:cone","Torus:torus","Plane:plane","Area Light:area_light","Camera:camera"}){
             var kind=pair.Split(':')[1];
             var entry=new MenuItem{Header=pair.Split(':')[0]};
-            entry.Click+=async(s,e)=>await Run("Ekleniyor …",async()=>{
+            entry.Click+=async(s,e)=>await Run("Adding object…",async()=>{
                 var a=new Map{{"kind",kind}};
                 if(kind=="area_light"||kind=="camera"){a["position"]=new[]{2,2,4};a["look_at"]=new[]{0,0,0};}
                 var r=await Call("create",a);await Refresh((string)r["target"]);Dirty();
@@ -279,10 +279,10 @@ class Studio {
         w.Loaded+=async(s,e)=>{
             if(!test)timer.Start();
             try{
-                await Run("Sahne okunuyor …",async()=>{
+                await Run("Loading scene…",async()=>{
                     Directory.CreateDirectory(scratch);
                     await Refresh();Dirty();
-                    if(names.Count==0)ShowImage(Path.Combine(root,"examples","onizleme.png"),"Örnek görüntü",true);
+                    if(names.Count==0)ShowImage(Path.Combine(root,"examples","preview.png"),"Sample Preview",true);
                     if(test)await Demo();
                 },test);
                 if(test){
@@ -304,6 +304,7 @@ class Studio {
     [STAThread] public static void Main(string[] args){
         bool test=args.Contains("--self-test");
         if(test)Environment.SetEnvironmentVariable("AGENT_RENDER_SESSION","studio-test-"+Guid.NewGuid().ToString("N"));
+        CultureInfo.DefaultThreadCurrentUICulture = CultureInfo.GetCultureInfo("en-US");
         var app=new Application();
         try{app.Run(new Studio(test).w);}
         catch(Exception ex){if(test)throw;MessageBox.Show(ex.Message,"Agent Render Studio");}

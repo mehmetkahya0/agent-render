@@ -39,7 +39,7 @@ def _world(world, warn):
     bg = _source(world.node_tree, "OUTPUT_WORLD")
     if bg and bg.type == 'BACKGROUND' and not any(i.is_linked for i in bg.inputs[:2]):
         return {"color": list(bg.inputs[0].default_value[:3]), "strength": bg.inputs[1].default_value}
-    warn("HDRI veya düğümlü ortam taşınamadı. Araç kendi ortam aydınlatmasını kullanacak.")
+    warn("Cannot export this HDRI or node-based world. Agent Render will use its default environment.")
     return None
 
 
@@ -51,11 +51,11 @@ def _area(obj, warn):
     height = l.size_y if l.shape in {"RECTANGLE", "ELLIPSE"} else l.size
     size = [l.size * abs(sx), height * abs(sy)]
     if min(size) <= 0:
-        raise ValueError(f"{obj.name} alan ışığının boyutları sıfır olamaz.")
+        raise ValueError(f"Area light '{obj.name}' must have positive width and height.")
     if l.shape in {"DISK", "ELLIPSE"}:
-        warn(f"{obj.name} eliptik alan ışığı dikdörtgene çevrildi.")
+        warn(f"Converted disk or ellipse area light '{obj.name}' to a rectangle.")
     if l.spread < math.pi - 1e-5:
-        warn(f"{obj.name} ışığının yayılım açısı 180° olarak alındı.")
+        warn(f"Set the spread of light '{obj.name}' to 180 degrees.")
     power = l.energy * 2.0 ** l.exposure
     if not l.normalize:
         power *= l.area(matrix_world=obj.matrix_world)
@@ -67,18 +67,18 @@ def _area(obj, warn):
         color = [a * b for a, b in zip(color, src.inputs[0].default_value)]
         power *= src.inputs[1].default_value
     elif l.node_tree:
-        warn(f"{obj.name} için karmaşık ışık düğümleri atlandı.")
+        warn(f"Skipped complex shader nodes on light '{obj.name}'.")
     return {"color": color, "size": size, "power": power}
 
 
 def _camera(obj, warn):
     c = obj.data
     if c.shift_x or c.shift_y:
-        warn(f"{obj.name} lens kaydırması taşınamadı. Kadraj değişebilir.")
+        warn(f"Camera '{obj.name}' uses lens shift, which cannot be exported. Framing may change.")
     if not c.dof.use_dof:
         return {}
     if c.type != 'PERSP':
-        warn(f"{obj.name} için yalnız perspektif kamerada alan derinliği destekleniyor.")
+        warn(f"Skipped depth of field on '{obj.name}'. Only perspective cameras support it.")
         return {}
     distance = c.dof.focus_distance
     target = c.dof.focus_object
@@ -87,9 +87,9 @@ def _camera(obj, warn):
         direction = obj.matrix_world.col[2].to_3d().normalized()
         distance = abs((target.matrix_world.translation - origin).dot(direction))
         if c.dof.focus_subtarget:
-            warn(f"{obj.name} odak noktası için kemik yerine nesne merkezi kullanıldı.")
+            warn(f"Camera '{obj.name}' will focus on the object origin instead of the target bone.")
     if c.dof.aperture_blades or c.dof.aperture_ratio != 1:
-        warn(f"{obj.name} için dairesel diyafram kullanılacak.")
+        warn(f"Camera '{obj.name}' will use a circular aperture.")
     return {
         "focus_distance": max(1e-6, distance),
         "aperture_radius": c.lens / (2000.0 * c.dof.aperture_fstop),
@@ -110,8 +110,8 @@ def _material_warnings(objects, warn):
                         if socket and (socket.is_linked or socket.default_value != 0):
                             unusual.add(label)
             if unusual:
-                warn(f"{m.name} malzemesi glTF'e tam aktarılamayabilir. "
-                     "Kritik kanalları UV dokularına dönüştürün. " + ", ".join(sorted(unusual)))
+                warn(f"Some features of material '{m.name}' may be lost in glTF. "
+                     "Bake the affected channels into UV textures. Check " + ", ".join(sorted(unusual)))
 
 
 def _annotate(gltf, scene, warn):
@@ -143,9 +143,9 @@ def _annotate(gltf, scene, warn):
         if extra:
             node.setdefault("extras", {})["agent_render"] = extra
     if scene.camera and "active_camera" not in data:
-        warn("Etkin kamera dışa aktarılamadı. Kamera türünü ve görünürlüğünü kontrol edin.")
+        warn("Could not export the active camera. Check its type and render visibility.")
     if scene.unit_settings.scale_length != 1.0:
-        warn("Özel birim ölçeği kullanılmıyor. Bir Blender birimi 1 m kabul edilecek.")
+        warn("Ignoring the custom unit scale. One Blender unit equals one meter.")
     _material_warnings(exported, warn)
 
 
@@ -155,7 +155,7 @@ def _rewrite(source, destination, scene, warn):
     with source.open("rb") as src, destination.open("wb") as dst:
         magic, version, length, n, kind = struct.unpack("<4sIII4s", src.read(20))
         if (magic, version, length, kind) != (b"glTF", 2, source.stat().st_size, b"JSON"):
-            raise ValueError("Blender geçerli bir GLB üretmedi.")
+            raise ValueError("Blender did not produce a valid GLB file.")
         doc = json.loads(src.read(n))
         _annotate(doc, scene, warn)
         payload = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
@@ -169,7 +169,7 @@ def export_scene(path):
     """Export the active scene. Keep an existing destination intact on failure."""
     path = Path(path).absolute()
     if path.suffix.lower() != ".glb":
-        raise ValueError("Çıktı dosyasının uzantısı .glb olmalı.")
+        raise ValueError("The output filename must end in .glb.")
     path.parent.mkdir(parents=True, exist_ok=True)
     scene = bpy.context.scene
     warnings = []
@@ -183,7 +183,7 @@ def export_scene(path):
             export_extras=False, export_draco_mesh_compression_enable=False,
         )
         if "FINISHED" not in result:
-            raise RuntimeError("Blender glTF aktarımını tamamlayamadı.")
+            raise RuntimeError("Blender could not complete the glTF export.")
         final = Path(tmp) / "scene.glb"
         _rewrite(raw, final, scene, warnings.append)
         final.replace(path)
@@ -193,7 +193,7 @@ def export_scene(path):
 class EXPORT_SCENE_OT_agent_render(bpy.types.Operator, ExportHelper):
     bl_idname = "export_scene.agent_render"
     bl_label = "Agent Render GLB"
-    bl_description = "Etkin sahnenin geçerli karesini ışıklar ve kameralarla aktarır"
+    bl_description = "Export the current frame of the active scene with lights and cameras"
     filename_ext = ".glb"
     filter_glob: bpy.props.StringProperty(default="*.glb", options={'HIDDEN'})
 
@@ -205,7 +205,7 @@ class EXPORT_SCENE_OT_agent_render(bpy.types.Operator, ExportHelper):
             return {'CANCELLED'}
         for message in report["warnings"]:
             self.report({'WARNING'}, message)
-        self.report({'INFO'}, f"Aktarıldı — {report['path']}")
+        self.report({'INFO'}, f"Exported {report['path']}")
         return {'FINISHED'}
 
 
@@ -226,7 +226,7 @@ def unregister():
 if __name__ == "__main__":
     if "--" in sys.argv:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("output", type=Path, help="Çıktı dosyası (.glb)")
+        parser.add_argument("output", type=Path, help="Output file (.glb)")
         args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
         print(json.dumps(export_scene(args.output)))
     else:

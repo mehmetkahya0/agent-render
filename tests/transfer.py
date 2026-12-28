@@ -85,7 +85,7 @@ bpy.ops.object.shade_smooth()
 material("Copper", (0.75, 0.2, 0.04))
 bpy.ops.object.light_add(type="AREA", location=(1.6, -2.6, 4.5))
 lamp = bpy.context.object
-lamp.name = "Işık"
+lamp.name = "Key Light ✓"
 lamp.data.shape = "RECTANGLE"
 lamp.data.size, lamp.data.size_y = 1.25, 0.75
 lamp.scale = (2.0, 1.5, 1.0)
@@ -107,7 +107,7 @@ cam.data.dof.aperture_fstop = 4.0
 cam.data.dof.focus_distance = 7.2
 bpy.context.view_layer.update()
 
-path = out / "ışıklı sahne.glb"
+path = out / "lighting test ✓.glb"
 exporter.register()
 try:
     assert bpy.ops.export_scene.agent_render(filepath=str(path)) == {"FINISHED"}
@@ -135,7 +135,7 @@ try:
     for source, name in [(path, "first"), (out / "roundtrip.glb", "second")]:
         summary = run("open", path=str(source))
         assert summary["active_camera"] == "Main", summary
-        area = run("inspect", target="Işık")
+        area = run("inspect", target="Key Light ✓")
         assert area["type"] == "area_light" and abs(area["power"] - 300) < 1e-4, area
         np.testing.assert_allclose(area["size"], [2.5, 1.125], atol=1e-5)
         np.testing.assert_allclose(area["color"], [0.93, 0.82, 0.75], atol=1e-5)

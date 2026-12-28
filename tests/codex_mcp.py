@@ -86,17 +86,17 @@ try:
     print("Tools:", list(inventory["data"][0]["tools"]), flush=True)
     tool("reset", confirm=True)
     tool("batch", steps=[
-        {"command": "create", "args": {"kind": "cube", "name": "kasa", "size": [2, .4, 1], "bevel": .09, "color": "#296675"}},
-        {"command": "create", "args": {"kind": "cylinder", "name": "delik", "radius": .25, "height": .8}},
-        {"command": "boolean", "args": {"target": "kasa", "tool": "delik"}},
-        {"command": "render", "args": {"out": "kesim.png", "width": 480, "height": 320, "samples": 12}},
+        {"command": "create", "args": {"kind": "cube", "name": "case", "size": [2, .4, 1], "bevel": .09, "color": "#296675"}},
+        {"command": "create", "args": {"kind": "cylinder", "name": "bore", "radius": .25, "height": .8}},
+        {"command": "boolean", "args": {"target": "case", "tool": "bore"}},
+        {"command": "render", "args": {"out": "cut.png", "width": 480, "height": 320, "samples": 12}},
     ])
-    assert tool("inspect", target="kasa")["target"] == "kasa"
-    tool("set", target="kasa", color="#c85515")
-    tool("render", out="renk.png", width=480, height=320, samples=12)
-    assert tool("diff", out="fark.png")["changed"]
-    tool("export", path="kasa.glb")
-    assert tool("open", path="kasa.glb")["object_count"] == 1
+    assert tool("inspect", target="case")["target"] == "case"
+    tool("set", target="case", color="#c85515")
+    tool("render", out="color.png", width=480, height=320, samples=12)
+    assert tool("diff", out="difference.png")["changed"]
+    tool("export", path="case.glb")
+    assert tool("open", path="case.glb")["object_count"] == 1
     print("PASS Codex MCP")
 finally:
     server.stdin.close()

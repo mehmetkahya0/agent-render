@@ -1,5 +1,5 @@
 # Makes the portable folder and zip in <root>\out from app\dist (run install.ps1 and build-kernels.ps1 first).
-param([string]$Version = '1.0.0-studio')
+param([string]$Version = '1.0.0-studio-en')
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid version' }
 $app = Split-Path $PSScriptRoot

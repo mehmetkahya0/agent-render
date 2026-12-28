@@ -17,7 +17,7 @@
  <Style x:Key="Label" TargetType="TextBlock"><Setter Property="FontSize" Value="12"/><Setter Property="Foreground" Value="#A7AFBA"/><Setter Property="Margin" Value="0,12,0,5"/></Style>
  <Style x:Key="Head" TargetType="TextBlock"><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="FontSize" Value="15"/></Style>
  <Style TargetType="ListBoxItem"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ListBoxItem">
- <Border Name="Row" Background="Transparent" CornerRadius="5" Padding="8,7"><ContentPresenter/></Border>
+ <Border ToolTip="{Binding Content, RelativeSource={RelativeSource TemplatedParent}}" Name="Row" Background="Transparent" CornerRadius="5" Padding="8,7"><ContentPresenter/></Border>
  <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#2A2F34"/></Trigger><Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="#513B24"/><Setter Property="Foreground" Value="#FFBD70"/></Trigger></ControlTemplate.Triggers>
  </ControlTemplate></Setter.Value></Setter></Style>
 </Window.Resources>
@@ -34,49 +34,49 @@
  <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="18,0">
  <Path Stroke="#FFAB57" StrokeThickness="2.3" Data="M1,8 L14,1 27,8 27,23 14,30 1,23 Z M1,8 L14,15 27,8 M14,15 L14,30 M7,12 L7,20 14,24" VerticalAlignment="Center"/>
  <TextBlock FontWeight="SemiBold" FontSize="17" Margin="10,0,22,0" VerticalAlignment="Center">Agent Render <Run Foreground="#FFA953">Studio</Run></TextBlock>
- <Button Name="New" Content="Yeni"/><Button Name="Open" Margin="6,0" Content="Sahne aç"/><Button Name="Export" Content="GLB kaydet"/>
- <Button Name="Demo" Content="Örnek sahne" Margin="16,0,0,0"/>
+ <Button Name="New" Content="New"/><Button Name="Open" Margin="6,0" Content="Open Scene"/><Button Name="Export" Content="Save GLB"/>
+ <Button Name="Demo" Content="Sample Scene" Margin="16,0,0,0"/>
  </StackPanel>
  <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="16,0">
- <Button Name="Save" Content="PNG kaydet" Margin="0,0,8,0"/>
- <Button Name="Render" Content="▶   Render al" Foreground="#24190F" Background="#FFAD5B" Padding="22,9"/>
+ <Button Name="Save" Content="Save PNG" Margin="0,0,8,0"/>
+ <Button Name="Render" Content="▶   Render" Foreground="#24190F" Background="#FFAD5B" Padding="22,9"/>
  </StackPanel></Grid>
  <DockPanel Grid.Row="1" Background="#1C1F23" Margin="0,0,1,0">
  <StackPanel DockPanel.Dock="Top" Margin="14,16,14,6">
- <DockPanel><Button Name="Refresh" DockPanel.Dock="Right" Content="↻" FontSize="18" Padding="8,2" ToolTip="CLI ve MCP değişikliklerini getir"/><TextBlock Name="Count" Style="{StaticResource Head}" VerticalAlignment="Center">Sahne</TextBlock></DockPanel>
- <TextBlock Style="{StaticResource Label}">Nesne ara</TextBlock><TextBox Name="Search"/>
+ <DockPanel><Button Name="Refresh" DockPanel.Dock="Right" Content="↻" FontSize="18" Padding="8,2" ToolTip="Refresh the scene after CLI or MCP changes"/><TextBlock Name="Count" Style="{StaticResource Head}" VerticalAlignment="Center">Scene</TextBlock></DockPanel>
+ <TextBlock Style="{StaticResource Label}">Search objects</TextBlock><TextBox Name="Search"/>
  </StackPanel>
  <StackPanel DockPanel.Dock="Bottom" Margin="14,10,14,16">
- <UniformGrid Columns="2"><Button Name="Add" Content="+  Ekle" Margin="0,0,3,0"/><Button Name="Delete" Content="Sil" Margin="3,0,0,0"/></UniformGrid>
- <Button Name="Checkpoint" Content="Geri dönüş noktası oluştur" Margin="0,8,0,4" FontSize="12"/>
- <Button Name="Restore" Content="Noktaya dön" FontSize="12"/>
+ <UniformGrid Columns="2"><Button Name="Add" Content="+  Add" Margin="0,0,3,0"/><Button Name="Delete" Content="Delete" Margin="3,0,0,0"/></UniformGrid>
+ <Button Name="Checkpoint" Content="Create Checkpoint" Margin="0,8,0,4" FontSize="12"/>
+ <Button Name="Restore" Content="Restore Checkpoint" FontSize="12"/>
  </StackPanel>
  <ListBox Name="Objects" Margin="8,4" Background="Transparent" Foreground="#D5D9DF" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.VirtualizationMode="Recycling"/>
  </DockPanel>
  <DockPanel Grid.Row="1" Grid.Column="1">
  <Grid DockPanel.Dock="Top" Height="51" Margin="16,0">
- <TextBlock Name="Caption" FontWeight="SemiBold" VerticalAlignment="Center" Text="Önizleme"/>
- <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center"><Button Name="Views" Content="Dört açı" Padding="10,6"/><Button Name="Zoom" Margin="5,0,0,0" Content="1:1" Padding="10,6"/></StackPanel>
+ <TextBlock Name="Caption" FontWeight="SemiBold" VerticalAlignment="Center" Text="Preview"/>
+ <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center"><Button Name="Views" Content="Four Views" Padding="10,6"/><Button Name="Zoom" Margin="5,0,0,0" Content="1:1" Padding="10,6"/></StackPanel>
  </Grid>
  <TextBlock Name="Info" DockPanel.Dock="Bottom" Margin="16,13" Foreground="#A9B1BC" TextWrapping="Wrap"/>
  <Grid Margin="15,0" ClipToBounds="True"><Grid.Background><DrawingBrush TileMode="Tile" Viewport="0,0,22,22" ViewportUnits="Absolute"><DrawingBrush.Drawing><GeometryDrawing Brush="#181B20" Geometry="M0,0 H22 V22 H0 Z M0,0 H11 V11 H0 Z M11,11 H22 V22 H11 Z"/></DrawingBrush.Drawing></DrawingBrush></Grid.Background>
  <ScrollViewer Name="Viewport" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Disabled"><Image Name="Picture" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/></ScrollViewer>
- <Border Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center" Background="#EE22262C" Padding="24,18" CornerRadius="9"><TextBlock Name="Hint" Text="Sahne açın veya nesne ekleyin."/></Border>
+ <Border Name="Empty" HorizontalAlignment="Center" VerticalAlignment="Center" Background="#EE22262C" Padding="24,18" CornerRadius="9"><TextBlock Name="Hint" TextWrapping="Wrap" TextAlignment="Center" Text="Open a scene or add an object."/></Border>
  </Grid>
  </DockPanel>
  <DockPanel Grid.Row="1" Grid.Column="2" Background="#1C1F23">
- <Button Name="Apply" DockPanel.Dock="Bottom" Content="Değişiklikleri uygula" Margin="16,8,16,14" Background="#3D444C"/>
+ <Button Name="Apply" DockPanel.Dock="Bottom" Content="Apply Changes" Margin="16,8,16,14" Background="#3D444C"/>
  <ScrollViewer VerticalScrollBarVisibility="Auto">
  <StackPanel Margin="16">
- <TextBlock Style="{StaticResource Head}">Render ayarları</TextBlock>
- <TextBlock Style="{StaticResource Label}">Genişlik   ×   yükseklik  ·  px</TextBlock>
+ <TextBlock Style="{StaticResource Head}">Render Settings</TextBlock>
+ <TextBlock Style="{StaticResource Label}">Width   ×   height  ·  px</TextBlock>
  <UniformGrid Columns="2"><TextBox Name="W" Text="1280" Margin="0,0,3,0"/><TextBox Name="H" Text="720" Margin="3,0,0,0"/></UniformGrid>
- <UniformGrid Columns="2"><TextBlock Style="{StaticResource Label}">Örnek sayısı</TextBlock><TextBlock Style="{StaticResource Label}">Pozlama</TextBlock><TextBox Name="Samples" Text="32" Margin="0,0,3,0"/><TextBox Name="Exposure" Text="0" Margin="3,0,0,0"/></UniformGrid>
- <CheckBox Name="Denoise" IsChecked="True" Content="Gürültü giderme"/><CheckBox Name="Alpha" Content="Şeffaf arka plan"/>
+ <UniformGrid Columns="2"><TextBlock Style="{StaticResource Label}">Samples</TextBlock><TextBlock Style="{StaticResource Label}">Exposure</TextBlock><TextBox Name="Samples" Text="32" Margin="0,0,3,0"/><TextBox Name="Exposure" Text="0" Margin="3,0,0,0"/></UniformGrid>
+ <CheckBox Name="Denoise" IsChecked="True" Content="Denoise"/><CheckBox Name="Alpha" Content="Transparent background"/>
  <Border Height="1" Background="#353941" Margin="0,14"/>
- <TextBlock Style="{StaticResource Head}" Text="Özellikler"/><TextBlock Name="Selected" Text="Bir nesne seçin" Foreground="#FFB768" Margin="0,8" TextWrapping="Wrap"/>
+ <TextBlock Style="{StaticResource Head}" Text="Properties"/><TextBlock Name="Selected" Text="Select an object" Foreground="#FFB768" Margin="0,8" TextWrapping="Wrap"/>
  <StackPanel Name="Fields"/>
- 
+
  </StackPanel></ScrollViewer></DockPanel>
  </Grid>
 </DockPanel></Window>

@@ -332,5 +332,5 @@
 {"command":"create","args":{"kind":"area_light","name":"strip","position":[3.6,3.9,1.8],"look_at":[0,0.8,0.22],"color":"#e3f5ff","size":[0.95,4],"power":265}},
 {"command":"create","args":{"kind":"area_light","name":"rim","position":[1.5,4,-3.5],"look_at":[0,0.8,0.22],"color":"#fff4dc","size":[3,2],"power":475}},
 {"command":"create","args":{"kind":"camera","name":"product","position":[3.82,3.32,7.34],"look_at":[0,0.92,0.196],"fov":19.8}},
-{"command":"render","args":{"width":1440,"height":960,"samples":64,"out":"kamera.png"}}
+{"command":"render","args":{"width":1440,"height":960,"samples":64,"out":"camera.png"}}
 ]}
