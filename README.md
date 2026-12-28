@@ -1,8 +1,19 @@
 # agent-render 1.0.0
 
-Yapay zekâ agent'larının kısa komutlarla 3B sahne kurup Cycles ile render aldığı Windows programı. Arayüzü yoktur.
+Yapay zekâ agent'larının kısa komutlarla 3B sahne kurup Cycles ile render aldığı Windows programı. İsterseniz Türkçe masaüstü arayüzünü de kullanabilirsiniz.
 Her komut tek satır JSON yanıt verir. Sahne arka plandaki bir süreçte açık kalır; bu yüzden ilk render'dan sonraki
 değişiklikler hızlıdır.
+
+## Agent Render Studio
+
+ZIP'in tamamını yazılabilir bir klasöre çıkarın ve **Agent Render Studio.exe** dosyasına çift tıklayın. Motor için agent-render.exe aynı klasörde kalmalı. Studio, Windows'un .NET Framework 4.8 bileşenini kullanır.
+
+1. **Örnek sahne** ile fotoğraf makinesini yükleyin veya **Sahne aç** ile bir GLB ya da glTF seçin. Başlangıçta boş sahnede görünen fotoğraf yalnızca örnek görüntüdür.
+2. Sol listeden bir nesne seçin. Konum, açı, ölçek ve malzeme değerlerini değiştirip **Değişiklikleri uygula** düğmesine basın. Renk seçici tek malzemeli nesnelerde görünür.
+3. **Render al** veya **Dört açı** ile görüntüyü yenileyin. **PNG kaydet** görüntüyü, **GLB kaydet** sahneyi saklar. Önizleme gerçek zamanlı değildir.
+4. Aynı klasördeki CLI ve MCP varsayılan oturumu paylaşır. Harici değişiklikleri görmek için sahne listesinin yanındaki ↻ düğmesini kullanın. Pencere açıkken varsayılan oturum canlı tutulur. Kapatmadan önce sahnenizi kaydedin.
+
+Studio derlemesi .NET 8 SDK ile scripts/build-studio.ps1 üzerinden yapılır. scripts/package.ps1 arayüzü de pakete ekler.
 
 ## Gerekenler
 

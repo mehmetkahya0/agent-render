@@ -1,5 +1,5 @@
 # Makes the portable folder and zip in <root>\out from app\dist (run install.ps1 and build-kernels.ps1 first).
-param([string]$Version = '1.0.0')
+param([string]$Version = '1.0.0-studio')
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+(-[a-zA-Z0-9.-]+)?$') { throw 'Invalid version' }
 $app = Split-Path $PSScriptRoot
@@ -17,6 +17,7 @@ New-Item -ItemType Directory -Force "$out\lib", "$out\license\cycles" | Out-Null
 $unused = '^(usd_ms|MaterialX.*|python3.*|vulkan-1|epoxy-0|OpenEXRUtil)\.dll$'
 Get-ChildItem "$app\dist\*.dll" | Where-Object Name -notmatch $unused | Copy-Item -Destination $out
 Copy-Item "$app\dist\agent-render.exe", "$app\README.md", "$app\NOTICE.md" $out
+& "$PSScriptRoot\build-studio.ps1" -Destination $out
 Copy-Item "$app\docs", "$app\examples" $out -Recurse
 New-Item -ItemType Directory "$out\blender" | Out-Null
 Copy-Item "$app\blender\agent_render_export.py" "$out\blender"
